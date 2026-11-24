@@ -195,17 +195,17 @@ idf.py -B build-c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.c3 -D SDKCONFIG_
 
 ## 电脑端模板、USB 备份与视频匹配
 
-Python 3 标准库即可运行模板转换与匹配；真实 USB 串口另需 `pyserial`。支持 CSV（UTF-8 BOM / GB18030）、XLSX 首工作表及 DOCX 表格，中英文表头与重复条目点位合并：
+Python 3 标准库即可运行模板转换与匹配；真实 USB 串口另需 `pyserial`。支持 CSV（UTF-8 BOM / GB18030）、XLSX 首工作表及 DOCX 表格，中英文表头与重复条目点位合并；`-o`/`--output` 扩展名为 `.mjs` 时输出 `export default ...;` ES 模块：
 
 ```sh
 python3 tools/convert_actions.py 输入.xlsx --template-id CLEANROOM_SMOKE_V1 --template-name 洁净室验证 -o actions.json
 python3 tools/usb_manage.py --port COM5 status
 python3 tools/usb_manage.py --port COM5 info
 python3 tools/usb_manage.py --port COM5 export -o project.jsonl
-python3 tools/match_media.py --log project.jsonl --cam-a 原片A --cam-b 原片B --actions actions.json -o match_report.json
+python3 tools/match_media.py --log project.jsonl --cam-a 原片A --cam-b 原片B -o match_report.json
 ```
 
-匹配默认不递归，子目录素材需显式加 `--recursive`。A/B 分别校准相机时钟与创建时间的开始/结束基准，再按共同 `take_id` 汇合；废片参与匹配但不占正式段号，单机保留段正常占号。时间锚点不足、重复候选与损坏文件不会强配；查看报告中的 `pending_confirm`、`missing`、`unclassified`、`corrupt` 及异常证据。相机计时原始值不能未经证据换算就当作秒。
+`match_media.py` 与 `archive_project.py` 的 `--actions` 均可选：支持 `.json` / `.mjs`，省略时若 `phone/presets/<template_id>.mjs` 存在则自动加载内置预设。CLI 默认 `--window-hours 12` 对已校准相机按日志时间锚点及各段起止 `±12h` 并集过滤历史无关片段至 `ignored_outside_window`（`--all-media` 或 `--window-hours 0` 关闭过滤）。匹配默认不递归，子目录素材需显式加 `--recursive`。A/B 分别校准相机时钟与创建时间的开始/结束基准，再按共同 `take_id` 汇合；废片参与匹配但不占正式段号，单机保留段正常占号。时间锚点不足、重复候选与损坏文件不会强配；查看报告中的 `pending_confirm`、`missing`、`unclassified`、`corrupt` 及异常证据。相机计时原始值不能未经证据换算就当作秒。
 
 先导出并妥善保管备份，再显式执行以下重置；工具比较本地原始 JSONL 与设备当前项目、事件序号、拍摄编号、行数、LF 字节数，任一变化即拒绝。空备份无法证明项目身份，不用于重置。导出目标必须不存在。
 
@@ -213,17 +213,17 @@ python3 tools/match_media.py --log project.jsonl --cam-a 原片A --cam-b 原片B
 python3 tools/usb_manage.py --port COM5 reset --backup project.jsonl --confirm
 ```
 
-可导入 `tools.match_media`：`load_journal(jsonl_path)`、`scan_media(paths_a, paths_b, recursive=False)`、`calibrate_camera_offset(takes, clips, camera_idx)`（0=A，1=B，返回偏移秒或 `None`）、`group_split_parts(clips)`、`match_single_camera(takes, clip_groups, camera_idx, offset_sec)` 与 `match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False)`。完整项目报告保留各机的时间戳假设；自行调用低层分组时须使用对应假设。
+可导入 `tools.match_media`：`load_journal(jsonl_path)`、`scan_media(paths_a, paths_b, recursive=False)`、`calibrate_camera_offset(takes, clips, camera_idx)`（0=A，1=B，返回偏移秒或 `None`）、`group_split_parts(clips)`、`match_single_camera(takes, clip_groups, camera_idx, offset_sec)` 与 `match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False, window_hours=None)`。完整项目报告保留各机的时间戳假设；自行调用低层分组时须使用对应假设。
 
 目前验证使用合成 MP4 与模拟串口，不等于真实原片时间戳或新 USB 管理工具的硬件验收。
 
 ## 电脑端正式归档与核对表
 
 ```sh
-python3 tools/archive_project.py --log project.jsonl --cam-a 原片A --cam-b 原片B --actions actions.json -o 归档输出 --project-name 车间验证
+python3 tools/archive_project.py --log project.jsonl --cam-a 原片A --cam-b 原片B -o 归档输出 --project-name 车间验证
 ```
 
-默认不递归，子目录素材加 `--recursive`。输出项目目录名追加 `_层流烟雾流型验证`；不指定项目名称时使用模板名称与项目编号。内容分为：
+默认不递归，子目录素材加 `--recursive`；默认启用 `--window-hours 12` 过滤窗外历史片段（可用 `--all-media` 或 `--window-hours 0` 全量归档）。输出项目目录名追加 `_层流烟雾流型验证`；不指定项目名称时使用模板名称与项目编号。内容分为：
 
 - 每项拍摄内容的独立目录：正式文件按该项的保留段从 `第01段` 编号；单机素材仍占段号，分文件追加 `_part01`、`_part02`。
 - `_废片备查/`：保存已标记不用的片段，使用原 `take_id` 标识，不占正式段号。

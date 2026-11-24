@@ -381,7 +381,7 @@ def main(argv=None):
     parser.add_argument("input")
     parser.add_argument("--template-id", required=True)
     parser.add_argument("--template-name", required=True)
-    parser.add_argument("--output", default="actions.json")
+    parser.add_argument("-o", "--output", default="actions.json")
     parser.add_argument("--corrections")
     parser.add_argument("--section-filter")
     parser.add_argument("--area-name")
@@ -398,7 +398,9 @@ def main(argv=None):
             section_filter=args.section_filter,
             area_name=args.area_name,
         )
-        Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(result, ensure_ascii=False, indent=2)
+        text = f"export default {payload};\n" if Path(args.output).suffix.lower() == ".mjs" else payload + "\n"
+        Path(args.output).write_text(text, encoding="utf-8")
         return 0
     except (OSError, ValueError, KeyError, IndexError, ET.ParseError, zipfile.BadZipFile) as exc:
         print(str(exc), file=sys.stderr)

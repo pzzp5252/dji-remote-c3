@@ -222,6 +222,30 @@ class ConverterBehavior(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert_table_to_actions(conflict, "TPL", "模板")
 
+    def test_short_o_flag_and_mjs_output_round_trip(self):
+        csv_path = self.root / "actions.csv"
+        csv_path.write_text("编号,名称\nS01,静态检查\n", encoding="utf-8")
+        mjs_path = self.root / "actions.mjs"
+        rc = convert_main([str(csv_path), "--template-id", "MJS_TPL", "--template-name", "MJS模板", "-o", str(mjs_path)])
+        self.assertEqual(rc, 0)
+        raw = mjs_path.read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith("export default "))
+        self.assertTrue(raw.endswith(";\n"))
+        parsed = json.loads(raw[len("export default "):-2])
+        self.assertEqual(parsed["template_id"], "MJS_TPL")
+
+        with tempfile.TemporaryDirectory() as media_tmp:
+            fixture = Fixture(media_tmp)
+            fixture.take(action="S01", duration=10)
+            fixture.take(action="S01", duration=12)
+            fixture.late_anchor()
+            for event in fixture.events:
+                event["template_id"] = "MJS_TPL"
+            fixture.flush()
+            report = match_project(fixture.log, fixture.a, fixture.b, actions_path=mjs_path)
+            self.assertEqual(report["actions"]["template_id"], "MJS_TPL")
+            self.assertEqual(report["actions"]["actions"][0]["name"], "静态检查")
+
 
 class USBBackupBehavior(unittest.TestCase):
     def setUp(self):
@@ -842,6 +866,33 @@ class PipelineBehavior(unittest.TestCase):
         with self.assertRaises(ValueError):
             archive_project(custom_log, fixture.a, fixture.b, None, fixture.root / "custom_out")
         fixture.assert_sources(self)
+
+    def test_all_seven_builtin_mjs_presets_load_cleanly(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertEqual(list((repo_root / "schema" / "presets").glob("*.json")), [])
+        preset_files = sorted((repo_root / "phone" / "presets").glob("GMP_SMOKE_*.mjs"))
+        self.assertEqual(len(preset_files), 7)
+
+        fixture = self.fixture
+        fixture.take(action="S01", duration=10)
+        fixture.take(action="S01", duration=12)
+        fixture.late_anchor()
+
+        for preset_path in preset_files:
+            template_id = preset_path.stem
+            with self.subTest(template_id=template_id):
+                for event in fixture.events:
+                    event["template_id"] = template_id
+                fixture.flush()
+                for actions_arg in (preset_path, None):
+                    report = match_project(fixture.log, fixture.a, fixture.b, actions_path=actions_arg)
+                    actions = report["actions"]
+                    self.assertIsNotNone(actions)
+                    self.assertEqual(actions["schema_version"], 1)
+                    self.assertEqual(actions["template_id"], template_id)
+                    self.assertTrue(isinstance(actions.get("template_name"), str) and actions["template_name"])
+                    self.assertTrue(isinstance(actions.get("actions"), list) and len(actions["actions"]) > 0)
+                    self.assertEqual(report["actions_path"], str(preset_path.resolve()))
 
 
 if __name__ == "__main__":
