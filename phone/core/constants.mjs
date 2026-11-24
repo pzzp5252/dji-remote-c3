@@ -4,6 +4,8 @@ export const TEMPLATE_CACHE_KEY = 'dji-template-current';
 export const THEME_CACHE_KEY = 'dji-ui-theme';
 export const SOUND_CACHE_KEY = 'dji-ui-sound';
 export const STALE_STATUS_MS = 3500;
+export const STATUS_PROBE_AFTER_MS = 6500;
+export const STATUS_PROBE_TIMEOUT_MS = 4000;
 export const POINT_NAME_MAX_LENGTH = 64;
 
 // Offline H.264 Baseline video: one black 16×16 frame, 1 second, no audio.
@@ -69,6 +71,7 @@ export const CAPTURE_FEEDBACK_CODES = new Set(['START', 'START_ACK', 'START_CANC
 
 export const ERROR_REASONS = Object.freeze({
   disconnected: '连接已断开，请重新连接遥控器。',
+  status_stream_lost: '暂时收不到遥控器状态，连接已断开，请重新连接遥控器。',
   not_connected: '请先连接遥控器。',
   timeout: '没有收到确认，请先更新拍摄记录，不要重复点击。',
   recording_active: '请先停止录像，再修改拍摄项或相机选择。',

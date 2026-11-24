@@ -109,6 +109,8 @@ export function createInitialRuntimeState() {
     offlineRecordsBrowse: false,
     contiguousLocalSelectSeq: 0,
     manualDisconnecting: false,
+    probingLiveness: false,
+    connectedReadyAt: 0,
   };
 }
 

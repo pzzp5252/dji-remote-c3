@@ -116,6 +116,7 @@ async function fixture(t, options = {}) {
     fetchImpl: async () => ({ ok: true, json: async () => structuredClone(template) }),
     now: () => clock,
     monotonicNow: () => clock,
+    ...(options.livenessProbeMs !== undefined ? { livenessProbeMs: options.livenessProbeMs } : {}),
     ...(options.audioContextClass ? { audioContextClass: options.audioContextClass } : {}),
     clipboard: { writeText: async text => { copies.push(text); } },
     download: (name, text, mime) => downloads.push({ name, text, mime }),
@@ -4785,9 +4786,9 @@ test('V2 adversarial #5/#11/#12/#13/#14: DOM stability, project reuse & demo war
   assert.equal(fInit.q('#unselected-action-cta').hidden, true);
   assert.equal(fInit.q('#btn-cam-toggle-a').disabled, false);
 
-  // #14: phone/sw.js PRECACHE_URLS cache v16, self-contained inside phone/, includes core/* & views/*, every entry resolves on disk
+  // #14: phone/sw.js PRECACHE_URLS cache v17, self-contained inside phone/, includes core/* & views/*, every entry resolves on disk
   const swText = fs.readFileSync(path.resolve('phone/sw.js'), 'utf8');
-  assert.match(swText, /CACHE_NAME\s*=\s*['"]dji-field-ui-v16['"]/);
+  assert.match(swText, /CACHE_NAME\s*=\s*['"]dji-field-ui-v17['"]/);
   const blockMatch = swText.match(/PRECACHE_URLS\s*=\s*\[([\s\S]*?)\]/);
   assert.ok(blockMatch, 'PRECACHE_URLS array must exist in phone/sw.js');
   const precacheEntries = [...blockMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map(m => m[1]);
@@ -5290,4 +5291,317 @@ test('V4 Review Fix: partial batch failure syncs committed items cleanly and sho
   assert.equal(f.q('#status-banner').hidden, false);
   assert.equal(f.app.state.ledgerSyncError, null);
   assert.equal(shootTakeRow1.querySelector('[data-action="shoot-toggle-discard"]').disabled, false);
+});
+
+function createFakeGattClient({ statusOverrides = {}, onCommand = null } = {}) {
+  const listeners = new Map();
+  let curStatus = {
+    project_id: 'P',
+    template_id: 'T',
+    action_id: 'S01',
+    point_id: '',
+    target_cameras: 3,
+    active_participants: 0,
+    event_seq: 0,
+    take_id: 0,
+    active_take_id: 0,
+    phase: 'idle',
+    boot_id: 'boot-one',
+    mono_ms: 5000,
+    writable: true,
+    cameras: [
+      { connected: true, fresh: true, recording: false, ready: true, led: 1, video: true },
+      { connected: true, fresh: true, recording: false, ready: true, led: 1, video: true },
+    ],
+    ...statusOverrides,
+  };
+  const txChar = {
+    addEventListener: (n, fn) => {
+      if (!listeners.has(n)) listeners.set(n, new Set());
+      listeners.get(n).add(fn);
+    },
+    removeEventListener: (n, fn) => listeners.get(n)?.delete(fn),
+    startNotifications: async () => {},
+  };
+  const emitTx = (kind, id, payload) => {
+    for (const pkt of encodeMessage(kind, id, payload)) {
+      const value = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+      for (const fn of [...(listeners.get('characteristicvaluechanged') || [])]) {
+        fn({ target: Object.assign(txChar, { value }) });
+      }
+    }
+  };
+  const sentCommands = [];
+  const rxParser = new MessageReassembler();
+  let writeHook = null;
+  const rxChar = {
+    writeValueWithResponse: async packet => {
+      if (writeHook) await writeHook(packet);
+      const msg = rxParser.push(packet);
+      if (!msg) return;
+      const { requestId: id, data } = msg;
+      sentCommands.push({ id, data });
+      if (onCommand && onCommand({ id, data, emitTx, curStatus, setStatus: s => { curStatus = s; } }) === true) return;
+      queueMicrotask(() => {
+        if (data.cmd === 'GET_STATUS') {
+          emitTx(KINDS.REPLY, id, { ok: true, ...curStatus });
+        } else if (data.cmd === 'GET_LOG') {
+          emitTx(KINDS.LOG_BEGIN, id, {
+            project_id: curStatus.project_id, template_id: curStatus.template_id,
+            event_seq: 0, take_id: 0, lines: 0, bytes: 0, after_seq: data.after_seq || 0,
+          });
+          emitTx(KINDS.LOG_END, id, {
+            ok: true, project_id: curStatus.project_id, event_seq: 0, through_seq: 0, sent_lines: 0, sent_bytes: 0,
+          });
+        } else {
+          emitTx(KINDS.REPLY, id, { ok: true });
+        }
+      });
+    },
+  };
+  const infoChar = {
+    readValue: async () => new TextEncoder().encode(JSON.stringify({
+      protocol: 1, header_bytes: 8, max_command_bytes: 767, max_message_bytes: 4096, default_packet_bytes: 20,
+    })),
+  };
+  const deviceListeners = new Map();
+  const fakeDevice = {
+    id: 'real-ble-watchdog',
+    addEventListener: (n, fn) => {
+      if (!deviceListeners.has(n)) deviceListeners.set(n, new Set());
+      deviceListeners.get(n).add(fn);
+    },
+    removeEventListener: (n, fn) => deviceListeners.get(n)?.delete(fn),
+    gatt: {
+      connected: true,
+      connect: async () => fakeDevice.gatt,
+      disconnect: () => {
+        fakeDevice.gatt.connected = false;
+        for (const fn of [...(deviceListeners.get('gattserverdisconnected') || [])]) fn({ target: fakeDevice });
+      },
+      getPrimaryService: async () => ({
+        getCharacteristic: async uuid => uuid.endsWith('1001-7fbe-4dbf-9f6a-307ca69c6bc5') ? rxChar
+          : uuid.endsWith('1002-7fbe-4dbf-9f6a-307ca69c6bc5') ? txChar : infoChar,
+      }),
+    },
+  };
+  const client = new DjiBleClient({ bluetooth: { requestDevice: async () => fakeDevice } });
+  return {
+    client,
+    device: fakeDevice,
+    sentCommands,
+    emitTx,
+    setWriteHook: fn => { writeHook = fn; },
+    setStatus: s => { curStatus = { ...curStatus, ...s }; },
+  };
+}
+
+test('Lane 2: idle liveness watchdog fires status_stream_lost on probe timeout without onError overwrite, and respects mock defaults', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  t.after(() => t.mock.timers.reset());
+
+  let dropStatusReplies = false;
+  const gatt = createFakeGattClient({
+    onCommand: ({ data }) => (data.cmd === 'GET_STATUS' && dropStatusReplies),
+  });
+  const f = await fixture(t, { client: gatt.client });
+  await connect(f);
+
+  const countGetStatus = () => gatt.sentCommands.filter(c => c.data.cmd === 'GET_STATUS').length;
+  const baselineProbes = countGetStatus();
+
+  // Before 6500ms idle threshold: staleTimer ticks without sending GET_STATUS
+  f.elapse(5500);
+  t.mock.timers.tick(1000);
+  assert.equal(countGetStatus(), baselineProbes);
+
+  // At 6500ms: watchdog fires 1 GET_STATUS probe; device stops replying -> 1s later no duplicate probe
+  dropStatusReplies = true;
+  f.elapse(1000);
+  t.mock.timers.tick(1000);
+  await until(() => countGetStatus() === baselineProbes + 1, 'liveness GET_STATUS sent');
+  assert.equal(gatt.client.hasPendingRequests, true);
+
+  f.elapse(1000);
+  t.mock.timers.tick(1000);
+  assert.equal(countGetStatus(), baselineProbes + 1, 'must not send second probe while first is in flight');
+
+  // At 4000ms probe timeout: DjiBleClient closes synchronously and maps to status_stream_lost without onError overwrite
+  f.elapse(3000);
+  t.mock.timers.tick(3000);
+  await until(() => !f.app.state.connected, 'probe timeout disconnect');
+  assert.equal(f.q('#status-banner').dataset.tone, 'error');
+  assert.equal(f.q('#status-banner').dataset.errorCode, 'status_stream_lost');
+  assert.match(f.q('#status-banner-text').textContent, /暂时收不到遥控器状态，连接已断开，请重新连接遥控器。/);
+  assert.doesNotMatch(f.q('#status-banner-text').textContent, /通信异常/);
+
+  // Mock client disables watchdog by default, and explicit livenessProbeMs maps mock getStatus failure to status_stream_lost
+  const fMockDefault = await fixture(t);
+  await connect(fMockDefault);
+  const mockBaseline = fMockDefault.client.mockState.commands.filter(c => c.cmd === 'GET_STATUS').length;
+  fMockDefault.elapse(10000);
+  t.mock.timers.tick(1000);
+  assert.equal(fMockDefault.client.mockState.commands.filter(c => c.cmd === 'GET_STATUS').length, mockBaseline);
+
+  const fMockEnabled = await fixture(t, { livenessProbeMs: 3000 });
+  await connect(fMockEnabled);
+  fMockEnabled.client.getStatus = () => Promise.reject(new BleClientError('timeout', 'mock hang'));
+  fMockEnabled.elapse(3500);
+  t.mock.timers.tick(1000);
+  await until(() => !fMockEnabled.app.state.connected, 'mock fallback disconnect on failed probe');
+  assert.equal(fMockEnabled.q('#status-banner').dataset.errorCode, 'status_stream_lost');
+});
+
+test('Lane 2: successful liveness probe refreshes lastStatusReceivedAt, avoids 1s loops, and skips recording/hidden states', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  t.after(() => t.mock.timers.reset());
+
+  const gatt = createFakeGattClient();
+  const f = await fixture(t, { client: gatt.client });
+  await connect(f);
+  const countGetStatus = () => gatt.sentCommands.filter(c => c.data.cmd === 'GET_STATUS').length;
+  const initialLastStatus = f.app.state.lastStatusReceivedAt;
+  const baseCount = countGetStatus();
+
+  // Reach 6500ms -> probe fires and succeeds via REPLY (no unsolicited STATUS emitted)
+  f.elapse(6500);
+  t.mock.timers.tick(1000);
+  await until(() => countGetStatus() === baseCount + 1 && f.app.state.lastStatusReceivedAt > initialLastStatus, 'probe REPLY refreshes snapshot');
+  const refreshedAt = f.app.state.lastStatusReceivedAt;
+  assert.equal(f.app.state.connected, true);
+
+  // Next 5 seconds (< 6500ms since refreshedAt): must NOT loop every second
+  for (let i = 0; i < 5; i++) {
+    f.elapse(1000);
+    t.mock.timers.tick(1000);
+  }
+  assert.equal(countGetStatus(), baseCount + 1);
+
+  // Hidden visibility suppresses probe even past threshold
+  Object.defineProperty(f.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+  f.elapse(2000);
+  t.mock.timers.tick(1000);
+  assert.equal(countGetStatus(), baseCount + 1);
+
+  // Visible again -> timer-driven probe fires next probe (confirming probingLiveness reset cleanly)
+  Object.defineProperty(f.dom.window.document, 'visibilityState', { value: 'visible', configurable: true });
+  f.elapse(1000);
+  t.mock.timers.tick(1000);
+  await until(() => countGetStatus() === baseCount + 2 && f.app.state.lastStatusReceivedAt > refreshedAt, 'second probe after visible');
+  const countAfterVisible = countGetStatus();
+
+  // While recording (mode === 'stop'), watchdog does NOT probe
+  f.app.applyStatusSnapshot({
+    ...f.app.state.status,
+    phase: 'recording',
+    active_take_id: 1,
+    active_participants: 3,
+    cameras: [
+      { connected: true, fresh: true, recording: true, ready: false, led: 2, video: true },
+      { connected: true, fresh: true, recording: true, ready: false, led: 2, video: true },
+    ],
+  });
+  f.elapse(8000);
+  t.mock.timers.tick(1000);
+  assert.equal(countGetStatus(), countAfterVisible, 'must skip probe while recording');
+});
+
+test('Lane 2: visibilitychange getStatus failure after disconnect and pendingStart write failure preserve camera-button stop warning', async t => {
+  // 1. Visibility return getStatus() fails after mid-recording disconnect -> must NOT overwrite stop warning
+  let pendingVisibilityReply = null;
+  const gattVis = createFakeGattClient({
+    onCommand: ({ data }) => {
+      if (data.cmd === 'GET_STATUS' && pendingVisibilityReply === 'hold') {
+        pendingVisibilityReply = 'held';
+        return true;
+      }
+      return false;
+    },
+  });
+  const f1 = await fixture(t, { client: gattVis.client });
+  await connect(f1);
+  gattVis.emitTx(KINDS.STATUS, 0, {
+    ...f1.app.state.status,
+    phase: 'recording',
+    active_take_id: 1,
+    active_participants: 3,
+    cameras: [
+      { connected: true, fresh: true, recording: true, ready: false, led: 2, video: true },
+      { connected: true, fresh: true, recording: true, ready: false, led: 2, video: true },
+    ],
+  });
+  await until(() => f1.app.getRecordControlState().mode === 'stop' && !f1.app.state.syncingLog);
+
+  Object.defineProperty(f1.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+  f1.dom.window.document.dispatchEvent(new f1.dom.window.Event('visibilitychange'));
+  pendingVisibilityReply = 'hold';
+  Object.defineProperty(f1.dom.window.document, 'visibilityState', { value: 'visible', configurable: true });
+  f1.dom.window.document.dispatchEvent(new f1.dom.window.Event('visibilitychange'));
+  await until(() => pendingVisibilityReply === 'held', 'visibility GET_STATUS sent');
+
+  gattVis.device.gatt.disconnect();
+  await until(() => !f1.app.state.connected);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(f1.q('#status-banner').dataset.tone, 'error');
+  assert.match(f1.q('#status-banner-text').textContent, /请直接按相机机身快门键停止/);
+  assert.doesNotMatch(f1.q('#status-banner-text').textContent, /更新相机状态失败/);
+  assert.doesNotMatch(f1.q('#status-banner-text').textContent, /通信异常/);
+
+  // 2. Disconnect while pendingStart is in flight (even with async prevOnConnection) -> lastClosedError prevents onError overwrite
+  const gattStart = createFakeGattClient();
+  let asyncHookResolved = false;
+  gattStart.client.onConnection = async () => {
+    await Promise.resolve();
+    asyncHookResolved = true;
+  };
+  const f2 = await fixture(t, { client: gattStart.client });
+  await connect(f2);
+
+  gattStart.setWriteHook(async packet => {
+    // Fail START write with transport error -> _close triggers onConnection + onError synchronously
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    if (view.getUint16(4, true) === 0 && gattStart.sentCommands.length >= 2) {
+      throw new Error('gatt write lost');
+    }
+  });
+  const startPromise = f2.app.startRecording();
+  await startPromise;
+  await until(() => asyncHookResolved && !f2.app.state.connected);
+  assert.equal(f2.q('#status-banner').dataset.tone, 'error');
+  assert.match(f2.q('#status-banner-text').textContent, /请直接按相机机身快门键停止/);
+  assert.doesNotMatch(f2.q('#status-banner-text').textContent, /通信异常/);
+  assert.doesNotMatch(f2.q('#status-banner-text').textContent, /开始录像失败/);
+
+  // Unrelated onError must still surface normally
+  gattStart.client.onError(new BleClientError('callback_failed', 'unrelated callback failure'));
+  assert.match(f2.q('#status-banner-text').textContent, /通信异常失败/);
+});
+
+test('Lane 2: styles.css places transient banner offsets cleanly inside mobile and desktop media queries', () => {
+  const css = fs.readFileSync(path.resolve('phone/styles.css'), 'utf8');
+  const mobileIdx = css.indexOf('@media (max-width: 959px), (max-height: 559px)');
+  const desktopIdx = css.indexOf('@media (min-width: 960px) and (min-height: 560px)');
+  assert.ok(mobileIdx !== -1 && desktopIdx !== -1 && mobileIdx < desktopIdx);
+
+  const globalPart = css.slice(0, mobileIdx);
+  const mobilePart = css.slice(mobileIdx, desktopIdx);
+  const desktopPart = css.slice(desktopIdx);
+
+  assert.doesNotMatch(
+    globalPart,
+    /#app-root:has\(#view-shoot:not\(\[hidden\]\) #shoot-stage-ready:not\(\[hidden\]\)\)/,
+    'ready-stage transient offset must stay scoped inside mobile media query so desktop top:58px wins'
+  );
+  assert.match(
+    mobilePart,
+    /#app-root:has\(#view-shoot:not\(\[hidden\]\), #view-records:not\(\[hidden\]\)\)\s+\.status-banner-wrap\[data-banner-kind="transient"\]\s*\{[^}]*bottom:\s*calc\(80px \+ 60px \+ env\(safe-area-inset-bottom\)\)/
+  );
+  assert.match(
+    mobilePart,
+    /#app-root:has\(#view-shoot:not\(\[hidden\]\) #shoot-stage-ready:not\(\[hidden\]\)\)\s+\.status-banner-wrap\[data-banner-kind="transient"\]\s*\{[^}]*bottom:\s*calc\(var\(--deck-h\) \+ 60px \+ env\(safe-area-inset-bottom\)\)/
+  );
+  assert.match(
+    desktopPart,
+    /#app-root \.status-banner-wrap\[data-banner-kind="transient"\]\s*\{\s*top:\s*58px;\s*bottom:\s*auto;\s*\}/
+  );
 });

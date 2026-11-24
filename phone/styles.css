@@ -226,9 +226,6 @@ body { font-family: var(--font-sans); font-size: .9375rem; line-height: 1.4; -we
   padding: 0;
   pointer-events: none;
 }
-#app-root:has(#view-shoot:not([hidden]) #shoot-stage-ready:not([hidden])) .status-banner-wrap[data-banner-kind="transient"] {
-  bottom: calc(var(--deck-h) + 60px + env(safe-area-inset-bottom));
-}
 .status-banner-wrap[data-banner-kind="transient"] .status-banner {
   min-height: 34px;
   padding: 6px 14px;
@@ -1850,6 +1847,12 @@ dialog.ios-bottom-sheet::backdrop { background: rgb(0 0 0 / .5); }
     scrollbar-width: thin;
     padding-inline-end: 4px;
   }
+  #app-root:has(#view-shoot:not([hidden]), #view-records:not([hidden])) .status-banner-wrap[data-banner-kind="transient"] {
+    bottom: calc(80px + 60px + env(safe-area-inset-bottom));
+  }
+  #app-root:has(#view-shoot:not([hidden]) #shoot-stage-ready:not([hidden])) .status-banner-wrap[data-banner-kind="transient"] {
+    bottom: calc(var(--deck-h) + 60px + env(safe-area-inset-bottom));
+  }
 }
 
 /* Desktop & Wide Tablet (width >= 960px and height >= 560px) */
@@ -1857,7 +1860,7 @@ dialog.ios-bottom-sheet::backdrop { background: rgb(0 0 0 / .5); }
   html, body { height: 100dvh; overflow: hidden; }
   #app-root { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
   .workbench-shell { flex: 1 1 0; min-height: 0; gap: 10px; padding-top: 8px; padding-bottom: 12px; overflow: hidden; }
-  #app-root .status-banner-wrap[data-banner-kind="transient"] { top: auto; bottom: 24px; }
+  #app-root .status-banner-wrap[data-banner-kind="transient"] { top: 58px; bottom: auto; }
   .workbench-columns { flex: 1 1 0; min-height: 0; height: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; overflow: hidden; }
   .view-panel { gap: 12px; min-height: 0; }
   #view-list, #view-records { height: 100%; min-height: 0; overflow-y: auto; scrollbar-width: thin; padding-inline-end: 4px; }
