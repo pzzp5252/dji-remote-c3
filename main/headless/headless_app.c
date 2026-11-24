@@ -40,6 +40,7 @@ static SemaphoreHandle_t state_mutex;
 static QueueHandle_t discovery_queue, work_queue;
 static bool protocol_ready[2];
 static _Atomic bool worker_busy;
+static _Atomic bool s_capture_busy;
 static QueueHandle_t observation_queue;
 static cap_sample_t latest_samples[2];
 static _Atomic bool observation_overflow;
@@ -208,7 +209,7 @@ static bool connect_slot(int slot,const discovery_t *new_camera) {
     if(result==0) result=connect_logic_protocol_connect(slot,g_device_id,6,(const int8_t*)remote_mac,0,0,0,(uint8_t)slot);
     if(result!=0) {
         (void)ble_stop_scan();
-        if(ble_is_camera_connected(slot))(void)ble_disconnect(slot);
+        if(!ble_is_link_released(slot))(void)ble_disconnect(slot);
         connect_logic_set_slot_connecting(slot,false);
         headless_state_lock();
         g_camera_states[slot]=prior;
@@ -225,6 +226,7 @@ static bool connect_slot(int slot,const discovery_t *new_camera) {
     g_camera_states[slot].is_paired=true;
     g_camera_states[slot].is_connected=true;
     g_camera_states[slot].connection_state=CAM_STATE_CONNECTED;
+    g_camera_states[slot].last_status_timestamp=now_ms();
     protocol_ready[slot]=true;
     headless_state_unlock();
     if(new_camera) {
@@ -266,10 +268,23 @@ static void connection_worker(void *unused) {
             ESP_LOGI(TAG,"Discovery complete; use list and pair <slot> <index>");
         }
         int slot=next_slot;next_slot=(next_slot+1)%2;
-        headless_state_lock();
-        bool need=g_camera_states[slot].is_paired && !ble_is_camera_connected(slot);
-        headless_state_unlock();
         uint32_t now=now_ms();
+        headless_state_lock();
+        bool stalled=!atomic_load(&s_capture_busy) && protocol_ready[slot] && ble_is_camera_connected(slot) &&
+            !g_camera_states[slot].is_sleeping && (uint32_t)(now-g_camera_states[slot].last_status_timestamp)>=15000u;
+        if(stalled) {
+            protocol_ready[slot]=false;
+            g_camera_states[slot].is_connected=false;
+            g_camera_states[slot].is_initialized=false;
+            g_camera_states[slot].is_recording=false;
+            g_camera_states[slot].connection_state=CAM_STATE_PAIRED_DISCONNECTED;
+        }
+        bool need=g_camera_states[slot].is_paired && ble_is_link_released(slot);
+        headless_state_unlock();
+        if(stalled) {
+            ESP_LOGW(TAG,"Slot %d idle status timeout (>15s); disconnecting",slot+1);
+            (void)ble_disconnect(slot);
+        }
         if(need && (!attempted[slot] || (uint32_t)(now-last_attempt[slot])>=5000)) {
             atomic_store(&worker_busy,true);
             (void)connect_slot(slot,NULL);
@@ -324,6 +339,7 @@ static void console_command(const char *line) {
     else if(!strcmp(line,"quiet")) {
         esp_log_level_set("*",ESP_LOG_WARN);
         esp_log_level_set(TAG,ESP_LOG_INFO);
+        esp_log_level_set("PHONE_GATT",ESP_LOG_INFO);
         ESP_LOGI(TAG,"BLE/protocol diagnostics disabled");
     }
     else if(!strcmp(line,"list"))print_discovered();
@@ -399,6 +415,7 @@ void app_main(void) {
     load_pairings();
     esp_log_level_set("*",ESP_LOG_WARN);
     esp_log_level_set(TAG,ESP_LOG_INFO);
+    esp_log_level_set("PHONE_GATT",ESP_LOG_INFO);
     ESP_LOGI(TAG,"DJI-Remote V1 capture journal: BOOT starts/stops a take; CH343P 115200 8N1");
     if(!journal_open("/journal"))ESP_LOGE(TAG,"Journal unavailable: %s; START disabled, stop/export remain available",journal_error());
     char boot_id[32];
@@ -439,6 +456,7 @@ void app_main(void) {
         clearerr(stdin);
         if(dc_button_update(&button,gpio_get_level(CONFIG_HEADLESS_BUTTON_GPIO)==0,now_ms()))recording_button();
         update_feedback();
+        atomic_store(&s_capture_busy,control_service_active());
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

@@ -104,6 +104,7 @@ uint16_t ble_get_write_handle(int camera_index);
 uint16_t ble_get_notify_handle(int camera_index);
 uint16_t ble_get_cccd_handle(int camera_index);
 bool ble_is_camera_connected(int camera_index);
+bool ble_is_link_released(int camera_index);
 
 void ble_set_target_device(int camera_index, const char* name, const uint8_t* mac);
 

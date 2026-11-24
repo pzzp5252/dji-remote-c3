@@ -1,6 +1,7 @@
 #include "phone_gatt.h"
 #include "phone_wire.h"
 #include <string.h>
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -14,6 +15,7 @@
 #include "nimble/nimble_port.h"
 #include "services/gap/ble_svc_gap.h"
 
+#define TAG "PHONE_GATT"
 #define PHONE_QUEUE_DEPTH 4u
 #define PHONE_CONFIRM_TIMEOUT_MS 5000u
 
@@ -242,11 +244,17 @@ static void host_work(struct ble_npl_event *event) {
     /* The API consumes om even on error. Status 0 is only "sent", not an ACK. */
     int rc = om ? ble_gatts_indicate_custom(conn, s_tx_handle, om) : BLE_HS_ENOMEM;
     if (rc) {
+        bool closed = false;
         portENTER_CRITICAL(&s_lock);
         if (usable_locked(session)) {
             close_locked();
+            closed = true;
         }
         portEXIT_CRITICAL(&s_lock);
+        if (closed) {
+            ESP_LOGW(TAG, "Indicate failed conn=%u rc=%d; closing session=%lu",
+                     conn, rc, (unsigned long)session);
+        }
         schedule_work();
     }
 }
@@ -387,8 +395,11 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
             desc.role != BLE_GAP_ROLE_SLAVE) { /* SDK name for PERIPHERAL. */
             return false;
         }
+        uint32_t session = 0;
+        uint16_t active_conn = BLE_HS_CONN_HANDLE_NONE;
         portENTER_CRITICAL(&s_lock);
         bool extra = s_conn != BLE_HS_CONN_HANDLE_NONE;
+        active_conn = s_conn;
         if (!extra) {
             invalidate_locked();
             s_conn = event->connect.conn_handle;
@@ -396,10 +407,16 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
             s_closing = false;
             s_terminate_sent = false;
             s_advertising = false;
+            session = s_generation;
         }
         portEXIT_CRITICAL(&s_lock);
         if (extra) {
+            ESP_LOGW(TAG, "Rejecting extra phone conn=%u (active=%u)",
+                     event->connect.conn_handle, active_conn);
             ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        } else {
+            ESP_LOGI(TAG, "Phone connected conn=%u session=%lu",
+                     event->connect.conn_handle, (unsigned long)session);
         }
         return true;
     }
@@ -407,8 +424,12 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
         if (event->disconnect.conn.role != BLE_GAP_ROLE_SLAVE) {
             return false;
         }
+        bool matched = false;
+        uint32_t session = 0;
         portENTER_CRITICAL(&s_lock);
         if (s_conn == event->disconnect.conn.conn_handle) {
+            matched = true;
+            session = s_generation;
             invalidate_locked();
             s_conn = BLE_HS_CONN_HANDLE_NONE;
             s_mtu = 23;
@@ -416,21 +437,40 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
             s_terminate_sent = false;
         }
         portEXIT_CRITICAL(&s_lock);
+        if (matched) {
+            ESP_LOGI(TAG, "Phone disconnected conn=%u reason=0x%x session=%lu",
+                     event->disconnect.conn.conn_handle,
+                     event->disconnect.reason,
+                     (unsigned long)session);
+        }
         schedule_work();
         return true;
     }
     case BLE_GAP_EVENT_SUBSCRIBE: {
+        bool subscribed_evt = false;
+        bool unsubscribed_evt = false;
+        uint32_t session = 0;
         portENTER_CRITICAL(&s_lock);
         bool own = s_conn == event->subscribe.conn_handle;
         if (own && event->subscribe.attr_handle == s_tx_handle && !s_closing) {
+            session = s_generation;
             if (event->subscribe.cur_indicate) {
                 s_subscribed = true;
+                subscribed_evt = true;
             } else {
                 /* Do not allow old in-flight ACKs into a re-subscribed session. */
                 close_locked();
+                unsubscribed_evt = true;
             }
         }
         portEXIT_CRITICAL(&s_lock);
+        if (subscribed_evt) {
+            ESP_LOGI(TAG, "Phone subscribed TX conn=%u session=%lu",
+                     event->subscribe.conn_handle, (unsigned long)session);
+        } else if (unsubscribed_evt) {
+            ESP_LOGW(TAG, "Phone unsubscribed TX conn=%u; closing session=%lu",
+                     event->subscribe.conn_handle, (unsigned long)session);
+        }
         if (own) {
             schedule_work();
         }
@@ -447,6 +487,8 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
         return own;
     }
     case BLE_GAP_EVENT_NOTIFY_TX: {
+        bool indicate_failed = false;
+        uint32_t session = 0;
         portENTER_CRITICAL(&s_lock);
         bool own = s_conn == event->notify_tx.conn_handle;
         if (own && event->notify_tx.attr_handle == s_tx_handle &&
@@ -461,10 +503,18 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
                     s_tx_offset = 0;
                 }
             } else if (event->notify_tx.status != 0) {
+                session = s_generation;
+                indicate_failed = true;
                 close_locked();
             }
         }
         portEXIT_CRITICAL(&s_lock);
+        if (indicate_failed) {
+            ESP_LOGW(TAG, "Indicate TX error conn=%u status=%d; closing session=%lu",
+                     event->notify_tx.conn_handle,
+                     event->notify_tx.status,
+                     (unsigned long)session);
+        }
         if (own) {
             schedule_work();
         }
@@ -488,9 +538,15 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
 }
 
 void phone_gatt_poll(uint64_t now_ms) {
+    bool timed_out = false;
+    uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
+    uint32_t session = 0;
     portENTER_CRITICAL(&s_lock);
     if (s_pending && now_ms >= s_pending_since &&
         now_ms - s_pending_since >= PHONE_CONFIRM_TIMEOUT_MS) {
+        timed_out = true;
+        conn = s_conn;
+        session = s_generation;
         close_locked();
     }
     bool needs_work = s_synced &&
@@ -498,6 +554,10 @@ void phone_gatt_poll(uint64_t now_ms) {
          (s_out_count && !s_pending && !s_closing) ||
          (s_conn == BLE_HS_CONN_HANDLE_NONE && !s_suspended && !s_advertising));
     portEXIT_CRITICAL(&s_lock);
+    if (timed_out) {
+        ESP_LOGW(TAG, "Indicate confirm timeout (>=%ums) conn=%u; closing session=%lu",
+                 (unsigned)PHONE_CONFIRM_TIMEOUT_MS, conn, (unsigned long)session);
+    }
     if (needs_work) {
         schedule_work();
     }
@@ -549,6 +609,8 @@ bool phone_gatt_send(uint32_t session, uint16_t id, uint8_t kind,
         (kind == PHONE_KIND_STATUS ? id != 0 : id == 0)) {
         return false;
     }
+    bool overflow_closed = false;
+    unsigned out_count = 0;
     portENTER_CRITICAL(&s_lock);
     bool current = usable_locked(session);
     bool available = current && s_out_count < PHONE_QUEUE_DEPTH;
@@ -563,9 +625,15 @@ bool phone_gatt_send(uint32_t session, uint16_t id, uint8_t kind,
         ++s_out_count;
     } else if (current) {
         /* An overflow must never hide an executed command's missing reply. */
+        overflow_closed = true;
+        out_count = s_out_count;
         close_locked();
     }
     portEXIT_CRITICAL(&s_lock);
+    if (overflow_closed) {
+        ESP_LOGW(TAG, "TX queue full (%u) kind=%u id=%u; closing session=%lu",
+                 out_count, (unsigned)kind, (unsigned)id, (unsigned long)session);
+    }
     if (current) {
         schedule_work();
     }

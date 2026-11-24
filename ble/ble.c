@@ -765,6 +765,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
                  event->conn_update_req.peer_params->itvl_max,
                  event->conn_update_req.peer_params->latency,
                  event->conn_update_req.peer_params->supervision_timeout);
+        if (get_profile_by_conn_id(event->conn_update_req.conn_handle) != NULL &&
+            event->conn_update_req.peer_params != NULL &&
+            event->conn_update_req.peer_params->supervision_timeout < 500) {
+            ESP_LOGW(TAG, "Rejecting camera L2CAP update req conn_handle=%d: timeout=%d < 500",
+                     event->conn_update_req.conn_handle,
+                     event->conn_update_req.peer_params->supervision_timeout);
+            return BLE_HS_EREJECT;
+        }
         return 0;  /* Return 0 to accept the update request */
 
     default:
@@ -963,6 +971,17 @@ esp_err_t ble_start_scanning_and_connect(int camera_index) {
     return ble_start_scan(mode, camera_index, 30000);
 }
 
+static const struct ble_gap_conn_params s_camera_conn_params = {
+    .scan_itvl = 0x0010,
+    .scan_window = 0x0010,
+    .itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN,
+    .itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX,
+    .latency = BLE_GAP_INITIAL_CONN_LATENCY,
+    .supervision_timeout = 500, /* 5.0s (10ms units) */
+    .min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
+    .max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
+};
+
 static void try_to_connect(int camera_index, const uint8_t *addr) {
     if (camera_index < 0 || camera_index >= BLE_MAX_CAMERAS) {
         ESP_LOGE(TAG, "Invalid camera index: %d", camera_index);
@@ -1007,7 +1026,7 @@ static void try_to_connect(int camera_index, const uint8_t *addr) {
     bda_reverse(addr, peer_addr.val);
 
     int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &peer_addr, 30000,
-                              NULL, gap_event_cb, NULL);
+                              &s_camera_conn_params, gap_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "Camera %d: ble_gap_connect failed: %d", camera_index, rc);
         s_connecting = false;
@@ -1106,7 +1125,7 @@ esp_err_t ble_connect_direct(int camera_index) {
     bda_reverse(p->target_mac, peer_addr.val);
 
     int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &peer_addr, 30000,
-                              NULL, gap_event_cb, NULL);
+                              &s_camera_conn_params, gap_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "ble_connect_direct: ble_gap_connect failed for camera %d: %d",
                  camera_index, rc);
@@ -1131,11 +1150,25 @@ esp_err_t ble_disconnect(int camera_index) {
         return ESP_FAIL;
     }
 
-    if (p->connection_status.is_connected && p->conn_id != UINT16_MAX) {
-        ESP_LOGI(TAG, "Disconnecting camera %d", camera_index);
-        ble_gap_terminate(p->conn_id, BLE_ERR_REM_USER_CONN_TERM);
+    if (p->conn_id != UINT16_MAX) {
+        ESP_LOGI(TAG, "Disconnecting camera %d (conn_handle=%d)", camera_index, p->conn_id);
+        int rc = ble_gap_terminate(p->conn_id, BLE_ERR_REM_USER_CONN_TERM);
         p->connection_status.is_connected = false;
+        if (rc == BLE_HS_ENOTCONN || rc == BLE_HS_ENOENT) {
+            ESP_LOGW(TAG, "Camera %d conn_handle=%d already closed (rc=%d); releasing slot",
+                     camera_index, p->conn_id, rc);
+            p->conn_id = UINT16_MAX;
+            p->handle_discovery.write_char_handle_found = false;
+            p->handle_discovery.notify_char_handle_found = false;
+            p->notify_char_handle = 0;
+            p->write_char_handle = 0;
+            p->cccd_handle = 0;
+            if (s_active_scan_camera_index == camera_index) {
+                s_active_scan_camera_index = -1;
+            }
+        }
     } else {
+        p->connection_status.is_connected = false;
         ESP_LOGW(TAG, "Camera %d is not connected", camera_index);
     }
 
@@ -1485,6 +1518,12 @@ bool ble_is_camera_connected(int camera_index) {
     if (camera_index < 0 || camera_index >= BLE_MAX_CAMERAS) return false;
     ble_profile_t* p = get_profile_by_camera_index(camera_index);
     return p ? p->connection_status.is_connected : false;
+}
+
+bool ble_is_link_released(int camera_index) {
+    if (camera_index < 0 || camera_index >= BLE_MAX_CAMERAS) return false;
+    ble_profile_t* p = get_profile_by_camera_index(camera_index);
+    return p != NULL && !p->connection_status.is_connected && p->conn_id == UINT16_MAX;
 }
 
 /* ----------------------------------------------------------------
