@@ -87,7 +87,7 @@ class Fixture:
         self.originals[path] = data
         return path
 
-    def take(self, action="D27", duration=10, cameras=("A", "B"), point="", parts=None, boot="boot1", source="boot"):
+    def take(self, action="D27", duration=10, cameras=("A", "B"), point="", parts=None, boot="boot1", source="boot", utc=EPOCH):
         self.take_count += 1
         take_id = self.take_count
         mono = take_id * 100000
@@ -112,7 +112,7 @@ class Fixture:
                 elapsed = 0
                 for part_index, part_duration in enumerate(intervals, 1):
                     name = "take%d_part%d.MP4" % (take_id, part_index) if len(intervals) > 1 else "take%d.MP4" % take_id
-                    self.clip(camera, name, EPOCH + first / 1000 + elapsed, part_duration, camera == "B")
+                    self.clip(camera, name, utc + first / 1000 + elapsed, part_duration, camera == "B")
                     elapsed += part_duration
         self.event("TAKE_END", mono + duration * 1000 + 25000, boot, take_id=take_id, action_id=action,
                    point_id=point, begin_boot_id=boot, begin_mono_ms=mono, complete=True, reason="stopped", cameras=evidence)
@@ -692,6 +692,156 @@ class PipelineBehavior(unittest.TestCase):
         self.assertEqual(rows[1][-3:], [True, "stopped", "检查灌装间A级层流下方气流"])
         self.assertEqual(rows[2][16:18], [False, "unexpected_stop"])
         self.assertIsNone(rows[2][18] if len(rows[2]) > 18 else None)
+
+    def test_cross_day_session_window_filter_and_all_media_mode(self):
+        fixture = self.fixture
+        fixture.take(duration=10)
+        fixture.take(duration=20)
+        fixture.late_anchor("boot1", EPOCH)
+        day6_utc = EPOCH + 5 * 86400
+        fixture.take(duration=15, boot="boot2", utc=day6_utc)
+        fixture.take(duration=25, boot="boot2", utc=day6_utc)
+        fixture.late_anchor("boot2", day6_utc)
+
+        fixture.clip("A", "hist_old.MP4", EPOCH - 30 * 86400, 12)
+        fixture.clip("A", "hist_mid_gap.MP4", EPOCH + 2.5 * 86400, 15)
+        t_hist = EPOCH - 20 * 86400
+        fixture.clip("A", "hist_part1.MP4", t_hist, 10)
+        fixture.clip("A", "hist_part2.MP4", t_hist + 10, 10)
+        fixture.clip("A", "sub/hist_part2.MP4", t_hist + 10, 12)
+        fixture.clip("A", "in_window.MP4", EPOCH + 3600, 18)
+        corrupt = fixture.a / "broken.MP4"
+        corrupt.write_bytes(b"not an mp4")
+        fixture.originals[corrupt] = corrupt.read_bytes()
+        no_ts = fixture.a / "zero_dur.MP4"
+        old_stamp = int(EPOCH - 30 * 86400 + 3600 + DELTA)
+        no_ts.write_bytes(media_file(creation=old_stamp, modification=old_stamp, duration=0))
+        fixture.originals[no_ts] = no_ts.read_bytes()
+
+        report = match_project(fixture.log, fixture.a, fixture.b, fixture.actions_path, recursive=True, window_hours=12.0)
+        ignored_a = report["cameras"]["A"]["ignored_outside_window"]
+        self.assertEqual(len(ignored_a), 5)
+        self.assertTrue(all(group["status"] == "ignored_outside_window" for group in ignored_a))
+        self.assertEqual(
+            {str(Path(path).relative_to(fixture.a)) for group in ignored_a for path in group["paths"]},
+            {"hist_old.MP4", "hist_mid_gap.MP4", "hist_part1.MP4", "hist_part2.MP4", "sub/hist_part2.MP4"},
+        )
+        self.assertFalse(any(item["code"] == "ambiguous_split_continuation" for item in report["cameras"]["A"]["anomalies"]))
+        self.assertFalse(any(item["code"] == "ambiguous_split_continuation" for item in report["anomalies"]))
+        self.assertEqual(
+            {Path(path).name for group in report["unclassified"]["A"] for path in group["paths"]},
+            {"in_window.MP4", "broken.MP4", "zero_dur.MP4"},
+        )
+
+        archived = fixture.archive(recursive=True, window_hours=12.0)
+        self.assertEqual(archived["counts"]["ignored_outside_window"], 5)
+        self.assertEqual(archived["counts"]["copied"], 11)
+        self.assertEqual(
+            {row["original_name"] for row in archived["files"] if row["destination"].startswith("_待确认/")},
+            {"in_window.MP4", "broken.MP4", "zero_dur.MP4"},
+        )
+
+        full_zero = match_project(fixture.log, fixture.a, fixture.b, fixture.actions_path, recursive=True, window_hours=0)
+        full_none = match_project(fixture.log, fixture.a, fixture.b, fixture.actions_path, recursive=True, window_hours=None)
+        self.assertEqual(full_zero["cameras"]["A"]["ignored_outside_window"], [])
+        self.assertEqual(full_none["cameras"]["A"]["ignored_outside_window"], [])
+        self.assertEqual(len(full_zero["unclassified"]["A"]), 8)
+        self.assertEqual(len(full_none["unclassified"]["A"]), 8)
+        self.assertTrue(any(item["code"] == "ambiguous_split_continuation" for item in full_zero["anomalies"]))
+
+        all_media_proc = subprocess.run(
+            [sys.executable, "tools/archive_project.py", "--log", str(fixture.log),
+             "--cam-a", str(fixture.a), "--cam-b", str(fixture.b),
+             "--actions", str(fixture.actions_path), "-o", str(fixture.root / "all_media_out"),
+             "--recursive", "--all-media"],
+            capture_output=True, text=True, check=False,
+        )
+        all_media_report = json.loads(all_media_proc.stdout)
+        self.assertEqual(all_media_report["counts"]["ignored_outside_window"], 0)
+        self.assertEqual(all_media_report["counts"]["copied"], 16)
+
+        match_out = fixture.root / "match_zero.json"
+        subprocess.run(
+            [sys.executable, "tools/match_media.py", "--log", str(fixture.log),
+             "--cam-a", str(fixture.a), "--cam-b", str(fixture.b),
+             "--actions", str(fixture.actions_path), "--recursive", "--window-hours", "0",
+             "-o", str(match_out)],
+            capture_output=True, text=True, check=False,
+        )
+        match_zero = json.loads(match_out.read_text(encoding="utf-8"))
+        self.assertEqual(match_zero["cameras"]["A"]["ignored_outside_window"], [])
+        self.assertEqual(len(match_zero["unclassified"]["A"]), 8)
+
+        fixture.take(duration=12, boot="boot3", utc=EPOCH + 6 * 86400)
+        unanchored = match_project(fixture.log, fixture.a, fixture.b, fixture.actions_path, recursive=True, window_hours=12.0)
+        self.assertEqual(unanchored["cameras"]["A"]["ignored_outside_window"], [])
+        self.assertEqual(unanchored["cameras"]["B"]["ignored_outside_window"], [])
+        fixture.assert_sources(self)
+
+    def test_builtin_mjs_preset_autoload_custom_fallback_and_idempotent_rerun(self):
+        fixture = self.fixture
+        fixture.take(action="S01", duration=10)
+        fixture.take(action="D01", duration=15)
+        fixture.late_anchor()
+        for event in fixture.events:
+            event["template_id"] = "GMP_SMOKE_THAW_2026R1"
+        fixture.flush()
+
+        report = match_project(fixture.log, fixture.a, fixture.b, actions_path=None)
+        expected_preset = (Path(__file__).resolve().parents[1] / "phone" / "presets" / "GMP_SMOKE_THAW_2026R1.mjs").resolve()
+        self.assertEqual(report["actions"]["template_id"], "GMP_SMOKE_THAW_2026R1")
+        self.assertEqual(report["actions_path"], str(expected_preset))
+
+        proc = subprocess.run(
+            [sys.executable, "tools/archive_project.py", "--log", str(fixture.log),
+             "--cam-a", str(fixture.a), "--cam-b", str(fixture.b),
+             "-o", str(fixture.output), "--window-hours", "12"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        first = json.loads(proc.stdout)
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["counts"], {"copied": 4, "skipped": 0, "unverified": 0, "conflicts": 0, "ignored_outside_window": 0})
+        self.assertEqual(first["mapping"]["source_actions"], str(expected_preset))
+        expected_actions_bytes = (json.dumps(first["mapping"]["actions"], indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        self.assertEqual((Path(first["project_dir"]) / "_台账" / "actions.json").read_bytes(), expected_actions_bytes)
+
+        second = archive_project(fixture.log, fixture.a, fixture.b, None, fixture.output, window_hours=12.0)
+        self.assertFalse(second["mapping_changed"])
+        self.assertEqual(second["counts"]["copied"], 0)
+        self.assertEqual(second["counts"]["skipped"], 4)
+        self.assertFalse((Path(first["project_dir"]) / "_台账" / "归档映射.v1.json").exists())
+
+        custom_actions = copy.deepcopy(fixture.actions)
+        custom_actions["template_id"] = "CUSTOM_NO_PRESET"
+        custom_mjs = fixture.root / "custom_actions.mjs"
+        custom_mjs_bytes = ("  export default  " + json.dumps(custom_actions, ensure_ascii=False, indent=2) + " ;\n").encode("utf-8")
+        custom_mjs.write_bytes(custom_mjs_bytes)
+        custom_log = fixture.root / "custom.jsonl"
+        custom_events = copy.deepcopy(fixture.events)
+        for event in custom_events:
+            event["template_id"] = "CUSTOM_NO_PRESET"
+        custom_log.write_bytes(b"".join(json_bytes(event) for event in custom_events))
+
+        explicit_mjs = match_project(custom_log, fixture.a, fixture.b, actions_path=custom_mjs)
+        self.assertEqual(explicit_mjs["actions"]["template_id"], "CUSTOM_NO_PRESET")
+        self.assertEqual(explicit_mjs["actions_path"], str(custom_mjs.resolve()))
+        refuse = subprocess.run(
+            [sys.executable, "tools/match_media.py", "--log", str(custom_log),
+             "--cam-a", str(fixture.a), "--cam-b", str(fixture.b),
+             "--actions", str(custom_mjs), "-o", str(custom_mjs)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(refuse.returncode, 1)
+        self.assertEqual(custom_mjs.read_bytes(), custom_mjs_bytes)
+
+        unlisted = match_project(custom_log, fixture.a, fixture.b, actions_path=None)
+        self.assertIsNone(unlisted["actions"])
+        self.assertIsNone(unlisted["actions_path"])
+        self.assertEqual([take["status"] for take in unlisted["takes"]], ["matched", "matched"])
+        with self.assertRaises(ValueError):
+            archive_project(custom_log, fixture.a, fixture.b, None, fixture.root / "custom_out")
+        fixture.assert_sources(self)
 
 
 if __name__ == "__main__":

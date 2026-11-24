@@ -445,15 +445,20 @@ def _ledger_sheets(mapping):
     return {"拍摄汇总": summary, "文件映射": files, "异常与修订": anomalies}
 
 
-def archive_project(jsonl_path, dir_a, dir_b, actions_path, output_root, project_name=None, recursive=False):
+def archive_project(jsonl_path, dir_a, dir_b, actions_path, output_root, project_name=None, recursive=False, window_hours=None):
     """Copy original clips without overwrite; return mapping, outcomes and ledger paths."""
-    report = match_project(jsonl_path, dir_a, dir_b, actions_path, recursive)
+    report = match_project(jsonl_path, dir_a, dir_b, actions_path, recursive, window_hours=window_hours)
     actions = report["actions"]
     if not actions or not isinstance(actions.get("template_name"), str):
         raise ValueError("archive requires an action dictionary with template_name")
-    log_bytes, actions_bytes = Path(jsonl_path).read_bytes(), Path(actions_path).read_bytes()
+    effective_actions_path = report.get("actions_path") or actions_path
+    log_bytes = Path(jsonl_path).read_bytes()
+    if actions_path is not None and Path(actions_path).suffix.lower() == ".json":
+        actions_bytes = Path(actions_path).read_bytes()
+    else:
+        actions_bytes = (json.dumps(actions, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     events = [json.loads(line) for line in log_bytes.splitlines()]
-    sources = [jsonl_path, actions_path]
+    sources = [jsonl_path] + ([effective_actions_path] if effective_actions_path else [])
     for inventory in report["inventory"].values():
         sources.extend(part["path"] for part in inventory["files"])
         sources.extend(part["path"] for part in inventory["duplicates"])
@@ -485,7 +490,8 @@ def archive_project(jsonl_path, dir_a, dir_b, actions_path, output_root, project
                               "errors": row["verification_errors"]})
     mapping = {"schema_version": 1, "tool": "archive_project", "project_id": report["project_id"],
                "template_id": report["template_id"], "project_name": title,
-               "source_log": str(Path(jsonl_path).resolve()), "source_actions": str(Path(actions_path).resolve()),
+               "source_log": str(Path(jsonl_path).resolve()),
+               "source_actions": str(Path(effective_actions_path).resolve()) if effective_actions_path else None,
                "actions": actions, "events": events, "takes": report["takes"], "cameras": report["cameras"],
                "files": files, "anomalies": anomalies, "unclassified": report["unclassified"],
                "destination_owners": {destination: list(owner) for destination, owner in sorted(reserved.items())},
@@ -508,7 +514,12 @@ def archive_project(jsonl_path, dir_a, dir_b, actions_path, output_root, project
     counts = {"copied": sum(row["copy_status"] == "copied" for row in files),
               "skipped": sum(row["copy_status"] == "skipped" and row["verified"] for row in files),
               "unverified": sum(not row["verified"] for row in files),
-              "conflicts": sum(len(row["conflicts"]) for row in files)}
+              "conflicts": sum(len(row["conflicts"]) for row in files),
+              "ignored_outside_window": sum(
+                  len(group["parts"])
+                  for camera_report in report["cameras"].values()
+                  for group in camera_report.get("ignored_outside_window", [])
+              )}
     return {"project_dir": str(root), "mapping_path": str(map_path), "workbook_path": str(workbook_path),
             "mapping_changed": changed, "previous_mapping_path": str(previous_version) if previous_version else None,
             "counts": counts, "mapping": mapping, "files": files, "anomalies": anomalies,
@@ -520,13 +531,17 @@ def main(argv=None):
     parser.add_argument("--log", required=True)
     parser.add_argument("--cam-a", required=True)
     parser.add_argument("--cam-b", required=True)
-    parser.add_argument("--actions", required=True)
+    parser.add_argument("--actions", default=None)
     parser.add_argument("-o", required=True)
     parser.add_argument("--project-name")
     parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--window-hours", type=float, default=12.0)
+    parser.add_argument("--all-media", action="store_true")
     args = parser.parse_args(argv)
+    window_hours = None if args.all_media or args.window_hours == 0 else args.window_hours
     try:
-        result = archive_project(args.log, args.cam_a, args.cam_b, args.actions, args.o, args.project_name, args.recursive)
+        result = archive_project(args.log, args.cam_a, args.cam_b, args.actions, args.o,
+                                 args.project_name, args.recursive, window_hours=window_hours)
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["ok"] else 1
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:

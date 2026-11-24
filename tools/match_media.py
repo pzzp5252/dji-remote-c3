@@ -21,6 +21,81 @@ else:
 EPOCH_1904_TO_UNIX = 2082844800
 SPLIT_BYTES = 14 * 1024 ** 3
 START_TOLERANCE = 15.0
+PRESETS_DIR = Path(__file__).resolve().parent.parent / "phone" / "presets"
+
+
+def _builtin_preset_path(template_id):
+    if (not isinstance(template_id, str) or not template_id or
+            template_id in (".", "..", "index") or not re.fullmatch(r"[A-Za-z0-9_.-]+", template_id)):
+        return None
+    candidate = PRESETS_DIR / (template_id + ".mjs")
+    return candidate if candidate.is_file() else None
+
+
+def _load_actions_file(path):
+    path = Path(path)
+    text = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".mjs":
+        stripped = text.strip()
+        match = re.match(r"^export\s+default\s+", stripped)
+        if not match:
+            raise ValueError("invalid .mjs actions module: missing export default")
+        body = stripped[match.end():].strip()
+        if body.endswith(";"):
+            body = body[:-1].strip()
+        return json.loads(body)
+    return json.loads(text)
+
+
+def _session_windows(journal, window_hours):
+    if window_hours is None or window_hours == 0:
+        return None
+    if not _number(window_hours) or window_hours < 0:
+        raise ValueError("window_hours must be a non-negative finite number")
+    if not journal["takes"] or not all(_number(take.get("begin_utc_sec")) for take in journal["takes"]):
+        return None
+    points = [anchor["utc_ms"] / 1000.0 for values in journal["anchors"].values() for anchor in values]
+    for take in journal["takes"]:
+        if _number(take.get("begin_utc_sec")):
+            points.append(take["begin_utc_sec"])
+        if _number(take.get("end_utc_sec")):
+            points.append(take["end_utc_sec"])
+    if not points:
+        return None
+    half = window_hours * 3600.0
+    merged = []
+    for start, end in sorted((point - half, point + half) for point in points):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _filter_outside_window(report, windows):
+    report["ignored_outside_window"] = []
+    if not windows or report["offset_sec"] is None:
+        return
+    offset = report["offset_sec"]
+    kept, ignored = [], []
+    for group in report["unclassified"]:
+        if (not group["errors"] and not group.get("candidate_take_ids") and
+                _number(group.get("camera_start_sec")) and _number(group.get("camera_end_sec"))):
+            cal_start = group["camera_start_sec"] - offset
+            cal_end = group["camera_end_sec"] - offset
+            if not any(cal_end >= win_start and cal_start <= win_end for win_start, win_end in windows):
+                group["status"] = "ignored_outside_window"
+                ignored.append(group)
+                continue
+        kept.append(group)
+    report["unclassified"] = kept
+    report["ignored_outside_window"] = ignored
+    if ignored:
+        ignored_ids = {group["group_id"] for group in ignored}
+        report["anomalies"] = [
+            item for item in report["anomalies"]
+            if not (item.get("code") == "ambiguous_split_continuation" and item.get("group_id") in ignored_ids)
+        ]
 
 
 def _number(value):
@@ -572,17 +647,21 @@ def match_single_camera(takes, clip_groups, camera_idx, offset_sec):
             "matches": matches, "unclassified": unclassified, "anomalies": anomalies}
 
 
-def match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False):
+def match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False, window_hours=None):
     """Load paths, independently match A/B, then join and number final-action takes."""
+    if window_hours is not None and (not _number(window_hours) or window_hours < 0):
+        raise ValueError("window_hours must be a non-negative finite number")
     journal = load_journal(jsonl_path)
     inventory = scan_media(dir_a, dir_b, recursive)
+    resolved_actions_path = Path(actions_path) if actions_path is not None else _builtin_preset_path(journal["template_id"])
     actions = None
-    if actions_path is not None:
-        actions = json.loads(Path(actions_path).read_text(encoding="utf-8-sig"))
+    if resolved_actions_path is not None:
+        actions = _load_actions_file(resolved_actions_path)
         if (not isinstance(actions, dict) or actions.get("schema_version") != 1 or
                 actions.get("template_id") != journal["template_id"] or
                 not isinstance(actions.get("actions"), list)):
             raise ValueError("actions dictionary schema/template does not match journal")
+    windows = _session_windows(journal, window_hours)
     cameras = {}
     for camera_idx, camera in enumerate(("A", "B")):
         calibration = _calibrate_camera(journal["takes"], inventory[camera]["files"], camera)
@@ -590,6 +669,7 @@ def match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False):
         report = match_single_camera(journal["takes"], groups, camera_idx, calibration["offset_sec"])
         report["calibration"] = calibration
         report["anomalies"] = inventory[camera]["errors"] + report["anomalies"]
+        _filter_outside_window(report, windows)
         cameras[camera] = report
     lookup = {camera: {row["take_id"]: row for row in report["matches"]}
               for camera, report in cameras.items()}
@@ -619,6 +699,7 @@ def match_project(jsonl_path, dir_a, dir_b, actions_path=None, recursive=False):
             "anomalies": journal["anomalies"] + [dict(item, camera=camera)
                 for camera, report in cameras.items() for item in report["anomalies"]],
             "inventory": inventory, "actions": actions,
+            "actions_path": str(resolved_actions_path.resolve()) if resolved_actions_path is not None else None,
             "time_semantics": "Camera creation is unverified local calendar evidence; offsets are per camera, never shared."}
 
 
@@ -630,12 +711,19 @@ def main(argv=None):
     parser.add_argument("--actions")
     parser.add_argument("-o")
     parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--window-hours", type=float, default=12.0)
+    parser.add_argument("--all-media", action="store_true")
     args = parser.parse_args(argv)
+    window_hours = None if args.all_media or args.window_hours == 0 else args.window_hours
     try:
-        report = match_project(args.log, args.cam_a, args.cam_b, args.actions, args.recursive)
+        report = match_project(args.log, args.cam_a, args.cam_b, args.actions, args.recursive, window_hours=window_hours)
         text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         if args.o:
-            sources = [args.log] + ([args.actions] if args.actions else [])
+            sources = [args.log]
+            if args.actions:
+                sources.append(args.actions)
+            if report.get("actions_path"):
+                sources.append(report["actions_path"])
             sources += [item["path"] for inventory in report["inventory"].values() for item in inventory["files"]]
             sources += [item["path"] for inventory in report["inventory"].values() for item in inventory["duplicates"]]
             write_report(args.o, text, sources)
