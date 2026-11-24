@@ -75,9 +75,10 @@ static void observe_samples(capture_t *c, const cap_sample_t samples[2], uint64_
         }
         if (newer) {
             e->last_sample_ms = s->status_ms;
-            /* Idle pushes reset the camera timer; retain the last recording
-             * observation as matching evidence in TAKE_END. */
-            if (s->recording || !e->seen_recording) e->record_time = s->record_time;
+            /* Idle pushes and initial/restarted recording frames may report 0;
+             * retain the last non-zero recording observation in TAKE_END. */
+            if ((s->recording && s->record_time > 0) || !e->seen_recording)
+                e->record_time = s->record_time;
             e->battery = s->battery;
             e->final_recording = s->recording;
             /* Reconnecting with an unchanged cached sample is not observation. */

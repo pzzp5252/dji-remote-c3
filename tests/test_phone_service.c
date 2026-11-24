@@ -58,6 +58,11 @@ static void usb(const char *json,uint64_t now) {
     control_service_command(command,cameras,now,&origin);cJSON_Delete(command);
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(usb_reply,"ok")));
 }
+static unsigned count_status(void) {
+    unsigned total=0;
+    for(unsigned i=0;i<count;i++)if(messages[i].id==0 && messages[i].kind==PHONE_KIND_STATUS)total++;
+    return total;
+}
 static void expect_error(uint16_t id,const char *error) {
     cJSON *reply=find_message(id,PHONE_KIND_REPLY);assert(reply);
     assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(reply,"ok")));
@@ -125,7 +130,32 @@ int main(void) {
     assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(end,"ok")));
     assert(!strcmp(cJSON_GetObjectItemCaseSensitive(end,"error")->valuestring,"project_changed"));cJSON_Delete(end);
     fail_send=true;enqueue(3,17,"{\"cmd\":\"GET_STATUS\"}");poll(1047);assert(drops==1 && !session);
-    poll(1048);cJSON_Delete(usb_reply);
+    poll(1048);
+    /* Verify periodic STATUS cadence: 1500ms when idle, 1000ms while a take is active. */
+    cameras[0].status_ms=cameras[1].status_ms=2000;
+    usb("{\"cmd\":\"INIT_PROJECT\",\"project_id\":\"P2\",\"template_id\":\"T\"}",2000);
+    usb("{\"cmd\":\"SELECT_ACTION\",\"project_id\":\"P2\",\"action_id\":\"S01\"}",2000);
+    assert(!control_service_active());
+    session=4;
+    unsigned status_base=count_status();
+    poll(2000);assert(count_status()==status_base+1);
+    poll(3000);assert(count_status()==status_base+1);
+    poll(3499);assert(count_status()==status_base+1);
+    poll(3500);assert(count_status()==status_base+2);
+    cameras[0].status_ms=cameras[1].status_ms=3600;
+    enqueue(4,18,"{\"cmd\":\"START\",\"project_id\":\"P2\",\"command_id\":\"CADENCE_1\"}");poll(3600);
+    assert(control_service_active() && journal_state()->take_id==1 && count_status()==status_base+2);
+    poll(4499);assert(count_status()==status_base+2);
+    poll(4500);assert(count_status()==status_base+3);
+    poll(5499);assert(count_status()==status_base+3);
+    poll(5500);assert(count_status()==status_base+4);
+    enqueue(4,19,"{\"cmd\":\"STOP\",\"project_id\":\"P2\",\"take_id\":1}");poll(5600);
+    cameras[0].status_ms=cameras[1].status_ms=5601;
+    control_service_observe(cameras,5601);assert(!control_service_active());
+    poll(6500);assert(count_status()==status_base+4);
+    poll(6999);assert(count_status()==status_base+4);
+    poll(7000);assert(count_status()==status_base+5);
+    cJSON_Delete(usb_reply);
     DIR *dir=opendir(root);assert(dir);struct dirent *entry;
     while((entry=readdir(dir))) {
         if(!strcmp(entry->d_name,".") || !strcmp(entry->d_name,".."))continue;

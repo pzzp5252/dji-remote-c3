@@ -5,6 +5,7 @@
 /managed_components
 .DS_Store
 sdkconfig.old
+/sdkconfig
 /release
 /.cache
 /build-c3

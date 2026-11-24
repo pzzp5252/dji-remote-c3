@@ -330,11 +330,13 @@ static void test_unexpected_stop_restart_and_autonomous_end(void) {
     capture_observe(&f.cap, s, 121);
     assert(f.cap.cameras[0].restarted && !f.cap.cameras[0].stop_confirmed);
     assert(f.cap.cameras[0].first_record_ms == 101 && f.cap.cameras[0].last_record_ms == 120);
+    assert(f.cap.cameras[0].record_time == 10);
     status(&s[0], 130, false, 1);
     status(&s[1], 131, false, 12);
     capture_observe(&f.cap, s, 140);
     assert(f.cap.phase == CAP_IDLE && f.ends == 1 && !f.end.complete);
     assert(f.end.cameras[0].restarted && f.end.cameras[1].unexpected_stop);
+    assert(f.end.cameras[0].record_time == 10);
     assert(!f.stops[0] && !f.stops[1]);
 
     setup(&f);
@@ -450,6 +452,75 @@ static void test_explicit_stop_covers_late_recording_peer(void) {
     assert(f.cap.phase==CAP_IDLE && f.end.cameras[1].stop_sent);
 }
 
+static void test_record_time_zero_boundaries(void) {
+    fixture_t f;
+    setup(&f);
+
+    /* 1. First-recording initial 0 clears pre-recording value; in-segment 0 keeps last non-zero. */
+    cap_sample_t s[2] = {ready(100), {0}};
+    s[0].record_time = 15;
+    assert(capture_begin(&f.cap, s, 100, 1, "cmd-1", "walk", "point.1", "boot_1", "usb", 1));
+    status(&s[0], 101, true, 0);
+    capture_observe(&f.cap, s, 101);
+    assert(f.cap.cameras[0].seen_recording && f.cap.cameras[0].record_time == 0);
+    status(&s[0], 102, true, 6);
+    capture_observe(&f.cap, s, 102);
+    assert(f.cap.cameras[0].record_time == 6);
+    status(&s[0], 103, true, 0);
+    capture_observe(&f.cap, s, 103);
+    assert(f.cap.cameras[0].record_time == 6);
+    assert(capture_stop(&f.cap, s, 110));
+    status(&s[0], 111, false, 0);
+    capture_observe(&f.cap, s, 111);
+    assert(f.cap.phase == CAP_IDLE && f.end.cameras[0].record_time == 6);
+
+    /* 2. Mid-segment restart initial 0 preserves prior non-zero until a later non-zero arrives. */
+    s[0] = ready(200);
+    s[1] = ready(200);
+    assert(capture_begin(&f.cap, s, 200, 2, "cmd-2", "walk", "point.1", "boot_1", "usb", 3));
+    status(&s[0], 201, true, 10);
+    status(&s[1], 201, true, 10);
+    capture_observe(&f.cap, s, 201);
+    assert(f.cap.phase == CAP_RECORDING && f.cap.cameras[0].record_time == 10);
+    status(&s[0], 210, false, 0);
+    capture_observe(&f.cap, s, 210);
+    assert(f.cap.phase == CAP_RECORDING && f.cap.cameras[0].unexpected_stop && f.cap.cameras[0].record_time == 10);
+    status(&s[0], 220, true, 0);
+    capture_observe(&f.cap, s, 220);
+    assert(f.cap.cameras[0].restarted && f.cap.cameras[0].record_time == 10);
+    status(&s[0], 222, true, 2);
+    capture_observe(&f.cap, s, 222);
+    assert(f.cap.cameras[0].record_time == 2);
+    assert(capture_stop(&f.cap, s, 230));
+    status(&s[0], 231, false, 0);
+    status(&s[1], 231, false, 12);
+    capture_observe(&f.cap, s, 231);
+    assert(f.cap.phase == CAP_IDLE && f.end.cameras[0].record_time == 2);
+
+    /* 3. Segment reset between takes and idle pre-recording reset behave cleanly. */
+    s[0] = ready(240);
+    s[1] = (cap_sample_t){0};
+    assert(capture_begin(&f.cap, s, 240, 3, "cmd-3", "walk", "point.1", "boot_1", "usb", 1));
+    status(&s[0], 241, true, 0);
+    capture_observe(&f.cap, s, 241);
+    assert(f.cap.cameras[0].record_time == 0);
+    assert(capture_stop(&f.cap, s, 250));
+    status(&s[0], 251, false, 0);
+    capture_observe(&f.cap, s, 251);
+    assert(f.cap.phase == CAP_IDLE && f.end.cameras[0].record_time == 0);
+
+    s[0] = ready(300);
+    s[0].record_time = 15;
+    assert(capture_begin(&f.cap, s, 300, 4, "cmd-4", "walk", "point.1", "boot_1", "usb", 1));
+    status(&s[0], 301, false, 0);
+    capture_observe(&f.cap, s, 301);
+    assert(!f.cap.cameras[0].seen_recording && f.cap.cameras[0].record_time == 0);
+    assert(capture_stop(&f.cap, s, 310));
+    status(&s[0], 311, false, 0);
+    capture_observe(&f.cap, s, 311);
+    assert(f.cap.phase == CAP_IDLE && f.end.cameras[0].record_time == 0);
+}
+
 int main(void) {
     test_durable_begin();
     test_single_ready_and_veto();
@@ -465,6 +536,7 @@ int main(void) {
     test_stop_deadline_and_leds();
     test_status_between_stop_request_and_dispatch();
     test_explicit_stop_covers_late_recording_peer();
+    test_record_time_zero_boundaries();
     puts("capture: all behavior tests passed");
     return 0;
 }

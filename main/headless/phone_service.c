@@ -140,8 +140,9 @@ void phone_service_poll(const cap_sample_t cameras[2],uint64_t now) {
     session=phone_gatt_session();
     if(!session) { cancel_log();status_session=0;return; }
     if(log_stage!=LOG_IDLE) { stream_step();return; }
+    const uint64_t status_interval=control_service_active()?1000u:1500u;
     if(phone_gatt_tx_idle(session) &&
-       (status_session!=session || now<status_time || now-status_time>=1000)) {
+       (status_session!=session || now<status_time || now-status_time>=status_interval)) {
         destination_t destination={.session=session,.id=0};
         if(send_json(destination,PHONE_KIND_STATUS,control_service_status(cameras,now))) {
             status_session=session;status_time=now;
