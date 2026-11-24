@@ -86,7 +86,7 @@ export async function selectAction(projectId, actionId, pointId = '') {
 
 `onStatus` 接收主动 STATUS 快照，可返回 Promise；慢回调期间只保留最新一条待处理快照，不累积过时状态。`onConnection` 接收 `{connected,deviceId? ,error?}`；回调不是连接成功的唯一依据，调用者仍必须 await connect。`onError` 是诊断通知，不替代请求 Promise 的 catch。回调抛错/拒绝会报告 `callback_failed`，不会成为后台未处理拒绝；onError 自身失败写 console.error。状态回调与日志存储、命令响应互不等待。
 
-主动 STATUS 约每秒一次，仅在发送队列空闲且没有日志流时生成。日志同步期间可能暂停主动状态推送，但仍可主动 GET_STATUS/STOP；只读实测确认状态查询回复可先于 LOG_END 到达。UI 应依据本地最后接收时间标记状态陈旧，不得把长期未更新的 recording=false 当作安全空闲。
+主动 STATUS 在拍摄活动期间约每 1 秒一次、空闲时约每 1.5 秒一次，仅在发送队列空闲且没有日志流时生成。日志同步期间可能暂停主动状态推送，但仍可主动 GET_STATUS/STOP；只读实测确认状态查询回复可先于 LOG_END 到达。UI 应依据本地最后接收时间标记状态陈旧，不得把长期未更新的 recording=false 当作安全空闲。
 
 request_id 自动递增且同一连接内不复用；65535 个 ID 耗尽后返回 `request_ids_exhausted`，需要调用者显式重连。待处理请求上限 32。旧连接监听器、未完成分片和排队写均不会跨连接继续执行。
 
