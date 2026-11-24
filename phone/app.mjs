@@ -2,15 +2,12 @@
 // Zero external dependencies; reuses DjiBleClient from ./ble-client.mjs.
 
 import { DjiBleClient } from './ble-client.mjs';
-import { SOUND_CACHE_KEY, STALE_STATUS_MS } from './core/constants.mjs';
+import { SOUND_CACHE_KEY, STALE_STATUS_MS, STATUS_PROBE_AFTER_MS, STATUS_PROBE_TIMEOUT_MS } from './core/constants.mjs';
 import { isValidTargetCameras } from './core/formatters.mjs';
 import { isTakeLocallyAcked, setTakeLocallyAcked } from './core/ledger.mjs';
 import { createMockBleClient, createMemoryStorage } from './core/mock-client.mjs';
 import { getAppShellMarkup } from './core/shell-template.mjs';
-import {
-  createInitialAppState,
-  createInitialRuntimeState,
-} from './core/app-state.mjs';
+import { createInitialAppState, createInitialRuntimeState } from './core/app-state.mjs';
 import { createWakeLockController } from './core/wake-lock.mjs';
 import { createAudioCueController } from './core/audio-cues.mjs';
 import { createFeedbackController } from './core/feedback.mjs';
@@ -35,6 +32,7 @@ export { DjiBleClient, BleClientError, UUIDS, KINDS } from './ble-client.mjs';
 export { BUILTIN_PRESETS, BUILTIN_PRESETS_BY_ID, getBuiltinPreset, getBuiltinPreset as loadPresetTemplate } from './presets/index.mjs';
 export {
   TEMPLATE_CACHE_KEY, THEME_CACHE_KEY, SOUND_CACHE_KEY, STALE_STATUS_MS,
+  STATUS_PROBE_AFTER_MS, STATUS_PROBE_TIMEOUT_MS,
   DEFAULT_TEMPLATE, LED_LABELS, TARGET_CAMERA_LABELS,
 } from './core/constants.mjs';
 export {
@@ -68,6 +66,7 @@ export function createApp({
   share = typeof navigator !== 'undefined' && typeof navigator.share === 'function' ? navigator.share.bind(navigator) : null,
   download = null,
   staleMs = STALE_STATUS_MS,
+  livenessProbeMs = null,
 } = {}) {
   if (!root) {
     throw new Error('createApp requires a root DOM element');
@@ -112,6 +111,9 @@ export function createApp({
       )
     : new DjiBleClient());
   const isMockMode = isMockUrl || Boolean(client?.mockState);
+  const effectiveProbeMs = livenessProbeMs !== null
+    ? (Number.isFinite(livenessProbeMs) && livenessProbeMs > 0 ? livenessProbeMs : 0)
+    : (isMockMode ? 0 : STATUS_PROBE_AFTER_MS);
   const storage = injectedStorage || (
     isMockUrl
       ? createMemoryStorage()
@@ -130,6 +132,7 @@ export function createApp({
     initialSoundEnabled,
   });
   const rt = createInitialRuntimeState();
+  if (state.connected) rt.connectedReadyAt = monotonicNow();
 
   // === Wire Modular Controllers ===
   let workbenchRender;
@@ -537,8 +540,9 @@ export function createApp({
           void bleSession.syncCurrentProject(targetProj, { silent: true });
         }
       }).catch(error => {
-        if (!rt.destroyed) feedback.handleError('更新相机状态', error);
-        if (!rt.destroyed && state.connected && connection === rt.connectionVersion && state.status.project_id) {
+        if (rt.destroyed || !state.connected || connection !== rt.connectionVersion) return;
+        feedback.handleError('更新相机状态', error);
+        if (state.status.project_id) {
           void bleSession.syncCurrentProject(state.status.project_id, { silent: true });
         }
       });
@@ -566,10 +570,43 @@ export function createApp({
   doc?.addEventListener?.('visibilitychange', onVisibilityChange);
   win?.addEventListener?.('resize', onWindowResize);
 
+  function probeConnectionLiveness() {
+    if (!effectiveProbeMs || rt.destroyed || !state.connected || state.connecting || rt.probingLiveness) return null;
+    if (doc?.visibilityState === 'hidden' || state.syncingLog || rt.isSyncLogStreamActive || client.hasPendingRequests) return null;
+    const nowMs = monotonicNow();
+    const lastActivityAt = Math.max(state.lastStatusReceivedAt || 0, rt.connectedReadyAt || 0);
+    if (lastActivityAt <= 0 || (nowMs - lastActivityAt) < effectiveProbeMs) return null;
+    const control = captureState.getRecordControlState(captureState.isReceiptStale(nowMs), nowMs);
+    if (control.mode !== 'start') return null;
+
+    const connVer = rt.connectionVersion;
+    rt.probingLiveness = true;
+    let probePromise;
+    try {
+      probePromise = Promise.resolve(client.getStatus({ timeoutMs: STATUS_PROBE_TIMEOUT_MS }));
+    } catch (error) {
+      probePromise = Promise.reject(error);
+    }
+    return probePromise.then(status => {
+      if (connVer === rt.connectionVersion) rt.probingLiveness = false;
+      if (!rt.destroyed && state.connected && connVer === rt.connectionVersion && status && typeof status === 'object') {
+        applyStatusSnapshot(status);
+      }
+      return status;
+    }).catch(() => {
+      if (!rt.destroyed && state.connected && connVer === rt.connectionVersion) {
+        client.disconnect();
+      }
+      if (connVer === rt.connectionVersion) rt.probingLiveness = false;
+      return null;
+    });
+  }
+
   const staleTimer = setInterval(() => {
     if (state.connected && state.lastStatusReceivedAt > 0) {
       workbenchRender.renderStalenessTick();
     }
+    probeConnectionLiveness();
   }, 1000);
   staleTimer?.unref?.();
 
@@ -619,9 +656,11 @@ export function createApp({
     unlockStatusAudio: audioCues.unlockStatusAudio,
     playStatusCue: audioCues.playStatusCue,
     updateStatusCues: audioCues.updateStatusCues,
+    probeConnectionLiveness,
     disconnect: bleSession.disconnect,
     destroy() {
       rt.destroyed = true;
+      rt.probingLiveness = false;
       captureActions.clearPendingCaptureRequests();
       rt.pendingTakeEdits.clear();
       rt.syncingTakeEdits.clear();

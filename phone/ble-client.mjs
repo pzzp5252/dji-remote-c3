@@ -113,6 +113,7 @@ export class DjiBleClient {
     this.session = null;
   }
   get connected() { return Boolean(this.session?.ready && this.session.active); }
+  get hasPendingRequests() { return Boolean(this.session?.active && this.session.pending.size > 0); }
   _notify(name, value) {
     const callback = this[name];
     if (typeof callback !== 'function') return;

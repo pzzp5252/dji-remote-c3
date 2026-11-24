@@ -133,6 +133,19 @@ export function createMockBleClient({
     t?.unref?.();
   }) : Promise.resolve());
 
+  let pendingRequests = 0;
+  let sessionToken = 0;
+  async function trackPending(fn) {
+    if (!state.connected) throw new BleClientError('disconnected');
+    const token = sessionToken;
+    pendingRequests += 1;
+    try {
+      return await fn();
+    } finally {
+      if (token === sessionToken) pendingRequests = Math.max(0, pendingRequests - 1);
+    }
+  }
+
   const client = {
     onStatus: null,
     onConnection: null,
@@ -140,6 +153,9 @@ export function createMockBleClient({
     mockState: state,
     get connected() {
       return state.connected;
+    },
+    get hasPendingRequests() {
+      return state.connected && pendingRequests > 0;
     },
     emitStatus(overrides = {}) {
       Object.assign(state, overrides);
@@ -173,6 +189,8 @@ export function createMockBleClient({
     async connect() {
       await wait(ackDelayMs);
       state.connected = true;
+      sessionToken += 1;
+      pendingRequests = 0;
       stopHeartbeat();
       if (heartbeatMs > 0) {
         heartbeatTimer = setInterval(() => {
@@ -205,37 +223,41 @@ export function createMockBleClient({
       stopHeartbeat();
       if (!state.connected) return;
       state.connected = false;
+      sessionToken += 1;
+      pendingRequests = 0;
       const err = new BleClientError('disconnected', 'disconnected');
       if (typeof client.onConnection === 'function') {
         void Promise.resolve(client.onConnection({ connected: false, error: err }));
       }
     },
-    async getStatus() {
-      if (!state.connected) throw new BleClientError('disconnected');
-      await wait(ackDelayMs);
-      return snapshotStatus();
+    getStatus() {
+      return trackPending(async () => {
+        await wait(ackDelayMs);
+        return snapshotStatus();
+      });
     },
-    async syncTime(utcMs = Date.now()) {
-      if (!state.connected) throw new BleClientError('disconnected');
-      state.commands.push({ cmd: 'TIME_SYNC', utc_ms: utcMs });
-      await wait(ackDelayMs);
-      state.time_synced = true;
-      state.time_anchor = { boot_id: state.boot_id, mono_ms: state.mono_ms, utc_ms: utcMs };
-      return {
-        ok: true,
-        utc_ms: utcMs,
-        target_cameras: state.target_cameras,
-        event_seq: state.events.length,
-        take_id: state.take_id,
-      };
+    syncTime(utcMs = Date.now()) {
+      return trackPending(async () => {
+        state.commands.push({ cmd: 'TIME_SYNC', utc_ms: utcMs });
+        await wait(ackDelayMs);
+        state.time_synced = true;
+        state.time_anchor = { boot_id: state.boot_id, mono_ms: state.mono_ms, utc_ms: utcMs };
+        return {
+          ok: true,
+          utc_ms: utcMs,
+          target_cameras: state.target_cameras,
+          event_seq: state.events.length,
+          take_id: state.take_id,
+        };
+      });
     },
-    async request(command) {
-      if (!state.connected) throw new BleClientError('disconnected');
-      if (!command || typeof command.cmd !== 'string') throw new BleClientError('invalid_command');
-      if (command.cmd === 'GET_LOG') throw new BleClientError('use_sync_log');
-      state.commands.push({ ...command });
-      await wait(ackDelayMs);
-      if (!state.connected) throw new BleClientError('disconnected');
+    request(command) {
+      return trackPending(async () => {
+        if (!command || typeof command.cmd !== 'string') throw new BleClientError('invalid_command');
+        if (command.cmd === 'GET_LOG') throw new BleClientError('use_sync_log');
+        state.commands.push({ ...command });
+        await wait(ackDelayMs);
+        if (!state.connected) throw new BleClientError('disconnected');
 
       if (command.cmd === 'RESET_PROJECT' || command.cmd === 'EXPORT_LOG') {
         const reply = { ok: false, error: 'usb_only' };
@@ -557,40 +579,42 @@ export function createMockBleClient({
         };
       }
       throw new BleClientError('unsupported_command', `Unsupported command: ${command.cmd}`);
+      });
     },
-    async syncLog(afterSeq, reqProjectId, onEvent) {
-      if (!state.connected) throw new BleClientError('disconnected');
-      state.commands.push({ cmd: 'GET_LOG', project_id: reqProjectId, after_seq: afterSeq });
-      await wait(ackDelayMs);
-      if (reqProjectId !== state.project_id) {
-        throw new BleClientError('invalid_log_begin', 'Project mismatch');
-      }
-      const snapshotEvents = state.events.slice();
-      const totalBytes = snapshotEvents.reduce((sum, e) => sum + utf8Encoder.encode(JSON.stringify(e)).length + 1, 0);
-      const slice = snapshotEvents.slice(afterSeq);
-      let cursor = afterSeq;
-      let sentBytes = 0;
-      for (const evt of slice) {
-        const raw = utf8Encoder.encode(JSON.stringify(evt));
-        await onEvent(evt, { project_id: reqProjectId, after_seq: evt.event_seq, raw });
-        cursor = evt.event_seq;
-        sentBytes += raw.length + 1;
-      }
-      return {
-        after_seq: cursor,
-        snapshot: {
-          project_id: state.project_id,
-          template_id: state.template_id,
-          target_cameras: state.target_cameras,
-          event_seq: snapshotEvents.length,
-          take_id: state.take_id,
-          lines: snapshotEvents.length,
-          bytes: totalBytes,
-          after_seq: afterSeq,
-        },
-        sent_lines: slice.length,
-        sent_bytes: sentBytes,
-      };
+    syncLog(afterSeq, reqProjectId, onEvent) {
+      return trackPending(async () => {
+        state.commands.push({ cmd: 'GET_LOG', project_id: reqProjectId, after_seq: afterSeq });
+        await wait(ackDelayMs);
+        if (reqProjectId !== state.project_id) {
+          throw new BleClientError('invalid_log_begin', 'Project mismatch');
+        }
+        const snapshotEvents = state.events.slice();
+        const totalBytes = snapshotEvents.reduce((sum, e) => sum + utf8Encoder.encode(JSON.stringify(e)).length + 1, 0);
+        const slice = snapshotEvents.slice(afterSeq);
+        let cursor = afterSeq;
+        let sentBytes = 0;
+        for (const evt of slice) {
+          const raw = utf8Encoder.encode(JSON.stringify(evt));
+          await onEvent(evt, { project_id: reqProjectId, after_seq: evt.event_seq, raw });
+          cursor = evt.event_seq;
+          sentBytes += raw.length + 1;
+        }
+        return {
+          after_seq: cursor,
+          snapshot: {
+            project_id: state.project_id,
+            template_id: state.template_id,
+            target_cameras: state.target_cameras,
+            event_seq: snapshotEvents.length,
+            take_id: state.take_id,
+            lines: snapshotEvents.length,
+            bytes: totalBytes,
+            after_seq: afterSeq,
+          },
+          sent_lines: slice.length,
+          sent_bytes: sentBytes,
+        };
+      });
     },
   };
 

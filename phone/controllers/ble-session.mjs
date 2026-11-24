@@ -45,6 +45,7 @@ export function createBleSessionController({
   let activeSyncPromise = null;
   let hasPendingSyncRequest = false;
   let nextSyncProject = '';
+  let lastClosedError = null;
 
   function syncCurrentProject(explicitProjectId = state.status.project_id, { silent = false, skipInitialRender = false } = {}) {
     if (rt.destroyed) return Promise.resolve(null);
@@ -174,6 +175,7 @@ export function createBleSessionController({
       await connectPromise;
       rt.wasUnexpectedDropInReady = false;
       state.connected = true;
+      if (!rt.connectedReadyAt) rt.connectedReadyAt = monotonicNow();
       state.connecting = false;
       void acquireWakeLock();
       setBanner('已连接，正在查看相机状态…', { tone: 'busy', code: 'GET_STATUS' });
@@ -219,6 +221,8 @@ export function createBleSessionController({
   function disconnect() {
     try {
       rt.manualDisconnecting = true;
+      rt.probingLiveness = false;
+      rt.connectedReadyAt = 0;
       rt.hasEnteredReadyWorkbench = false;
       rt.wasUnexpectedDropInReady = false;
       rt.smartLandedSessionKey = '';
@@ -519,21 +523,32 @@ export function createBleSessionController({
 
     const prevOnConnection = client.onConnection;
     client.onConnection = async info => {
-      if (typeof prevOnConnection === 'function') await prevOnConnection(info);
-      rt.connectionVersion += 1;
+      const wasProbingLiveness = Boolean(!info?.connected && rt.probingLiveness);
       const wasCaptureInFlight = Boolean(
-        rt.pendingStop || rt.pendingStart?.cancelRequested || rt.wasActiveCaptureMode ||
+        rt.pendingStop || rt.pendingStart || rt.wasActiveCaptureMode ||
         (state.status.phase && state.status.phase !== 'idle') || (state.status.active_take_id || 0) > 0
       );
+      if (!info?.connected) {
+        rt.probingLiveness = false;
+        if (info?.error) lastClosedError = info.error;
+      } else {
+        lastClosedError = null;
+      }
+      rt.connectionVersion += 1;
+      if (typeof prevOnConnection === 'function') await prevOnConnection(info);
       state.connected = Boolean(info?.connected);
       state.connecting = false;
       if (info?.connected) {
         rt.manualDisconnecting = false;
+        rt.probingLiveness = false;
+        rt.connectedReadyAt = monotonicNow();
         rt.wasUnexpectedDropInReady = false;
         rt.offlineRecordsBrowse = false;
       } else {
         const unexpectedDrop = !rt.manualDisconnecting;
         rt.manualDisconnecting = false;
+        rt.probingLiveness = false;
+        rt.connectedReadyAt = 0;
         if (unexpectedDrop && rt.hasEnteredReadyWorkbench && state.status.project_id && templateMatchesDevice()) {
           rt.wasUnexpectedDropInReady = true;
         } else {
@@ -559,13 +574,16 @@ export function createBleSessionController({
         if (unexpectedDrop && isAudioBaselineSet()) {
           playStatusCue('warning');
         }
+        const disconnectError = (unexpectedDrop && wasProbingLiveness)
+          ? new BleClientError('status_stream_lost', info?.error?.message || 'status_stream_lost')
+          : info?.error;
         if (unexpectedDrop && wasCaptureInFlight) {
           setBanner(
             '录像期间蓝牙连接已断开。请直接查看 A/B 相机屏幕与指示灯确认是否仍在录像；若仍在录像请直接按相机机身快门键停止（切勿盲按遥控器按键，以免误开新录像）。',
-            { tone: 'error', code: info?.error?.code || 'disconnected_during_capture', detail: info?.error?.message || '' }
+            { tone: 'error', code: disconnectError?.code || 'disconnected_during_capture', detail: disconnectError?.message || '' }
           );
-        } else if (info?.error && info.error.code && info.error.code !== 'disconnected') {
-          handleError('连接中断', info.error);
+        } else if (disconnectError && disconnectError.code && disconnectError.code !== 'disconnected') {
+          handleError('连接中断', disconnectError);
         } else {
           setBanner('连接已断开，请重新连接遥控器', { tone: 'warn', code: 'disconnected' });
         }
@@ -576,6 +594,10 @@ export function createBleSessionController({
     const prevOnError = client.onError;
     client.onError = error => {
       if (typeof prevOnError === 'function') prevOnError(error);
+      if (error && error === lastClosedError) {
+        lastClosedError = null;
+        return;
+      }
       handleError('通信异常', error);
     };
   }

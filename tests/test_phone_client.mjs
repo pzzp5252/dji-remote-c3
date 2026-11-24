@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { UUIDS, KINDS, encodeMessage, MessageReassembler, BleClientError, DjiBleClient } from '../phone/ble-client.mjs';
+import { createMockBleClient } from '../phone/core/mock-client.mjs';
 
 const utf8 = new TextEncoder();
 const info = { protocol: 1, header_bytes: 8, max_command_bytes: 767, max_message_bytes: 4096, default_packet_bytes: 20 };
@@ -629,4 +630,72 @@ test('missing writeValueWithResponse rejects connect with explicit Bluefy guidan
   delete device.rx.writeValueWithResponse;
   const client = new DjiBleClient({ bluetooth: { requestDevice: async () => device } });
   await assert.rejects(client.connect(), error => error.code === 'unsupported_write_with_response' && error.message.includes('Bluefy'));
+});
+
+test('hasPendingRequests tracks active BLE and mock requests cleanly across completion and disconnect', async t => {
+  const device = new FakeDevice();
+  const bleClient = new DjiBleClient({ bluetooth: { requestDevice: async () => device } });
+  t.after(() => bleClient.disconnect());
+  assert.equal(bleClient.hasPendingRequests, false);
+  await bleClient.connect();
+  assert.equal(bleClient.hasPendingRequests, false);
+
+  const statusReq = bleClient.getStatus();
+  assert.equal(bleClient.hasPendingRequests, true);
+  await until(() => device.commands.length === 1);
+  device.reply(0, { ok: true });
+  await statusReq;
+  assert.equal(bleClient.hasPendingRequests, false);
+
+  const logPromise = bleClient.syncLog(0, 'P', async () => {});
+  assert.equal(bleClient.hasPendingRequests, true);
+  await until(() => device.commands.length === 2);
+  const logId = device.commands[1].requestId;
+  begin(device, logId, []);
+  end(device, logId, []);
+  await logPromise;
+  assert.equal(bleClient.hasPendingRequests, false);
+
+  const droppedReq = bleClient.getStatus();
+  const droppedRejected = assert.rejects(droppedReq, /disconnected/);
+  assert.equal(bleClient.hasPendingRequests, true);
+  bleClient.disconnect();
+  assert.equal(bleClient.hasPendingRequests, false);
+  await droppedRejected;
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const mock = createMockBleClient({ projectId: 'P', templateId: 'T', ackDelayMs: 10 });
+  assert.equal(mock.hasPendingRequests, false);
+  const pConn = mock.connect();
+  t.mock.timers.tick(10);
+  await pConn;
+  assert.equal(mock.hasPendingRequests, false);
+
+  for (const [label, invoke] of [
+    ['getStatus', () => mock.getStatus()],
+    ['syncTime', () => mock.syncTime(1794220000000)],
+    ['request', () => mock.request({ cmd: 'GET_STATUS' })],
+    ['syncLog', () => mock.syncLog(0, 'P', async () => {})],
+  ]) {
+    const p = invoke();
+    assert.equal(mock.hasPendingRequests, true, label);
+    t.mock.timers.tick(10);
+    await p;
+    assert.equal(mock.hasPendingRequests, false, label);
+  }
+
+  const interrupted = mock.getStatus();
+  assert.equal(mock.hasPendingRequests, true);
+  mock.disconnect();
+  assert.equal(mock.hasPendingRequests, false);
+  const pReconn = mock.connect();
+  t.mock.timers.tick(10);
+  await pReconn;
+  await interrupted;
+  assert.equal(mock.hasPendingRequests, false);
+  const nextReq = mock.getStatus();
+  assert.equal(mock.hasPendingRequests, true);
+  t.mock.timers.tick(10);
+  await nextReq;
+  assert.equal(mock.hasPendingRequests, false);
 });
