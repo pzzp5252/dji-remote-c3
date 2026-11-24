@@ -4786,9 +4786,9 @@ test('V2 adversarial #5/#11/#12/#13/#14: DOM stability, project reuse & demo war
   assert.equal(fInit.q('#unselected-action-cta').hidden, true);
   assert.equal(fInit.q('#btn-cam-toggle-a').disabled, false);
 
-  // #14: phone/sw.js PRECACHE_URLS cache v17, self-contained inside phone/, includes core/* & views/*, every entry resolves on disk
+  // #14: phone/sw.js PRECACHE_URLS cache v18, self-contained inside phone/, includes core/* & views/*, every entry resolves on disk
   const swText = fs.readFileSync(path.resolve('phone/sw.js'), 'utf8');
-  assert.match(swText, /CACHE_NAME\s*=\s*['"]dji-field-ui-v17['"]/);
+  assert.match(swText, /CACHE_NAME\s*=\s*['"]dji-field-ui-v18['"]/);
   const blockMatch = swText.match(/PRECACHE_URLS\s*=\s*\[([\s\S]*?)\]/);
   assert.ok(blockMatch, 'PRECACHE_URLS array must exist in phone/sw.js');
   const precacheEntries = [...blockMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map(m => m[1]);
@@ -5604,4 +5604,58 @@ test('Lane 2: styles.css places transient banner offsets cleanly inside mobile a
     desktopPart,
     /#app-root \.status-banner-wrap\[data-banner-kind="transient"\]\s*\{\s*top:\s*58px;\s*bottom:\s*auto;\s*\}/
   );
+});
+
+test('iOS/Bluefy wakeLock triggers muted keepalive video as dual insurance and cleans up on disconnect', async t => {
+  let playCalls = 0;
+  let pauseCalls = 0;
+  let lockRequests = 0;
+  let lockReleases = 0;
+  const f = await fixture(t, {
+    configureWindow(win) {
+      Object.defineProperty(win.navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Bluefy/2.4.1',
+        configurable: true,
+      });
+      win.navigator.wakeLock = {
+        request: async type => {
+          assert.equal(type, 'screen');
+          lockRequests++;
+          return {
+            released: false,
+            addEventListener() {},
+            async release() {
+              lockReleases++;
+            },
+          };
+        },
+      };
+      if (win.HTMLMediaElement?.prototype) {
+        win.HTMLMediaElement.prototype.play = function () {
+          playCalls++;
+          assert.equal(this.muted, true);
+          assert.equal(this.defaultMuted, true);
+          assert.equal(this.playsInline, true);
+          assert.equal(this.loop, true);
+          assert.ok(this.hasAttribute('playsinline'));
+          assert.ok(this.hasAttribute('webkit-playsinline'));
+          assert.ok(this.hasAttribute('muted'));
+          return Promise.resolve();
+        };
+        win.HTMLMediaElement.prototype.pause = function () {
+          pauseCalls++;
+        };
+      }
+    },
+  });
+
+  await connect(f);
+  await until(() => lockRequests === 1 && playCalls >= 1);
+  assert.equal(f.q('#btn-screen-awake').dataset.mode, 'system');
+  assert.equal(f.dom.window.document.body.querySelectorAll('video').length, 1);
+
+  f.app.disconnect();
+  await until(() => lockReleases === 1 && pauseCalls >= 1);
+  assert.equal(f.dom.window.document.body.querySelectorAll('video').length, 0);
+  assert.equal(f.q('#btn-screen-awake').dataset.mode, 'idle');
 });

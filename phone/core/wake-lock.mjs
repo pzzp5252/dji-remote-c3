@@ -1,6 +1,12 @@
 import { SCREEN_KEEPALIVE_VIDEO } from './constants.mjs';
 import { setTextIfChanged } from './dom-utils.mjs';
 
+function isIosLikeBrowser(nav) {
+  const ua = String(nav?.userAgent || '');
+  if (!ua || /jsdom/i.test(ua)) return false;
+  return /iPad|iPhone|iPod|Bluefy/i.test(ua) || (/Macintosh/i.test(ua) && Number(nav?.maxTouchPoints) > 1);
+}
+
 export function createWakeLockController({ doc, win, el, rt, isConnected }) {
   let screenAwakeMessage = '未启用';
   let screenAwakeDetail = '未申请保持亮屏';
@@ -43,8 +49,12 @@ export function createWakeLockController({ doc, win, el, rt, isConnected }) {
       if (!keepAliveVideoEl) {
         const video = doc.createElement('video');
         video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
+        video.setAttribute('muted', '');
         video.setAttribute('aria-hidden', 'true');
         video.muted = true;
+        video.defaultMuted = true;
+        video.playsInline = true;
         video.loop = true;
         video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none';
         video.src = SCREEN_KEEPALIVE_VIDEO;
@@ -84,10 +94,14 @@ export function createWakeLockController({ doc, win, el, rt, isConnected }) {
   function acquireWakeLock() {
     if (rt.destroyed || !isConnected() || doc?.visibilityState === 'hidden') return Promise.resolve(false);
     wakeLockWanted = true;
-    if (wakeLockSentinel && !wakeLockSentinel.released) return Promise.resolve(true);
+    const nav = win?.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+    const needsVideoInsurance = isIosLikeBrowser(nav);
+    if (wakeLockSentinel && !wakeLockSentinel.released) {
+      if (needsVideoInsurance) void playKeepAliveVideo();
+      return Promise.resolve(true);
+    }
     if (wakeLockRequest) return wakeLockRequest;
     const generation = wakeLockGeneration;
-    const nav = win?.navigator || (typeof navigator !== 'undefined' ? navigator : null);
     if (!nav?.wakeLock?.request) return playKeepAliveVideo();
     const operation = (async () => {
       try {
@@ -106,6 +120,7 @@ export function createWakeLockController({ doc, win, el, rt, isConnected }) {
           }
         });
         setScreenAwakeNotice('system', '常亮中', '已申请系统保持亮屏');
+        if (needsVideoInsurance) void playKeepAliveVideo();
         return true;
       } catch (err) {
         if (!rt.destroyed && wakeLockWanted && generation === wakeLockGeneration && doc?.visibilityState !== 'hidden') {

@@ -58,6 +58,7 @@ static bool s_advertising;
 static bool s_subscribed;
 static bool s_closing;
 static bool s_terminate_sent;
+static bool s_conn_params_updated;
 static uint32_t s_generation;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_mtu = 23;
@@ -97,6 +98,7 @@ static void invalidate_locked(void) {
     s_pending = false;
     s_pending_bytes = 0;
     s_pending_since = 0;
+    s_conn_params_updated = false;
 }
 
 static bool usable_locked(uint32_t session) {
@@ -176,8 +178,12 @@ static void host_work(struct ble_npl_event *event) {
     uint16_t conn = s_conn;
     bool needs_advertising = s_conn == BLE_HS_CONN_HANDLE_NONE &&
                              !s_suspended && !s_advertising;
+    bool request_param_update = usable_locked(s_generation) && !s_conn_params_updated;
     if (terminate) {
         s_terminate_sent = true;
+    }
+    if (request_param_update) {
+        s_conn_params_updated = true;
     }
     portEXIT_CRITICAL(&s_lock);
     if (!synced) {
@@ -196,6 +202,19 @@ static void host_work(struct ble_npl_event *event) {
     }
     if (needs_advertising) {
         advertise();
+    }
+    if (request_param_update) {
+        static const struct ble_gap_upd_params s_phone_conn_params = {
+            .itvl_min = 12,             /* 15.0 ms */
+            .itvl_max = 24,             /* 30.0 ms (Apple req: min + 15ms <= max) */
+            .latency = 0,               /* 0 slave latency */
+            .supervision_timeout = 500, /* 5.0 s (Apple req: 2s..6s) */
+            .min_ce_len = 0,
+            .max_ce_len = 0,
+        };
+        int upd_rc = ble_gap_update_params(conn, &s_phone_conn_params);
+        ESP_LOGI(TAG, "Requested phone conn params conn=%u rc=%d (timeout=5000ms)",
+                 conn, upd_rc);
     }
 
     uint8_t header[PHONE_WIRE_HEADER_BYTES];
@@ -379,6 +398,7 @@ void phone_gatt_on_reset(void) {
     s_mtu = 23;
     s_closing = false;
     s_terminate_sent = false;
+    s_conn_params_updated = false;
     s_advertising = false;
     s_suspended = false;
     portEXIT_CRITICAL(&s_lock);
@@ -406,6 +426,7 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
             s_mtu = 23;
             s_closing = false;
             s_terminate_sent = false;
+            s_conn_params_updated = false;
             s_advertising = false;
             session = s_generation;
         }
@@ -415,8 +436,10 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
                      event->connect.conn_handle, active_conn);
             ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         } else {
-            ESP_LOGI(TAG, "Phone connected conn=%u session=%lu",
-                     event->connect.conn_handle, (unsigned long)session);
+            ESP_LOGI(TAG, "Phone connected conn=%u session=%lu itvl=%u latency=%u timeout=%u",
+                     event->connect.conn_handle, (unsigned long)session,
+                     (unsigned)desc.conn_itvl, (unsigned)desc.conn_latency,
+                     (unsigned)desc.supervision_timeout);
         }
         return true;
     }
@@ -532,6 +555,25 @@ bool phone_gatt_gap_event(struct ble_gap_event *event) {
         }
         return own;
     }
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        portENTER_CRITICAL(&s_lock);
+        bool own = s_conn == event->conn_update.conn_handle;
+        portEXIT_CRITICAL(&s_lock);
+        if (!own) {
+            return false;
+        }
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0) {
+            ESP_LOGI(TAG, "Phone conn params updated conn=%u status=%d itvl=%u latency=%u timeout=%u",
+                     event->conn_update.conn_handle, event->conn_update.status,
+                     (unsigned)desc.conn_itvl, (unsigned)desc.conn_latency,
+                     (unsigned)desc.supervision_timeout);
+        } else {
+            ESP_LOGI(TAG, "Phone conn params updated conn=%u status=%d",
+                     event->conn_update.conn_handle, event->conn_update.status);
+        }
+        return true;
+    }
     default:
         return false;
     }
@@ -551,6 +593,7 @@ void phone_gatt_poll(uint64_t now_ms) {
     }
     bool needs_work = s_synced &&
         ((s_closing && !s_terminate_sent) ||
+         (usable_locked(s_generation) && !s_conn_params_updated) ||
          (s_out_count && !s_pending && !s_closing) ||
          (s_conn == BLE_HS_CONN_HANDLE_NONE && !s_suspended && !s_advertising));
     portEXIT_CRITICAL(&s_lock);

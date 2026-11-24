@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -420,6 +421,7 @@ void app_main(void) {
     if(!journal_open("/journal"))ESP_LOGE(TAG,"Journal unavailable: %s; START disabled, stop/export remain available",journal_error());
     char boot_id[32];
     snprintf(boot_id,sizeof(boot_id),"%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random());
+    ESP_LOGI(TAG,"Boot id=%s reset_reason=%d",boot_id,(int)esp_reset_reason());
     control_service_init(boot_id,record_dispatch,NULL,monotonic_ms);
     const int leds[2]={CONFIG_HEADLESS_LED1_GPIO,CONFIG_HEADLESS_LED2_GPIO};
     for(int i=0;i<2;i++)if(leds[i]>=0) {
